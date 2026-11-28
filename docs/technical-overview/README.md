@@ -1,13 +1,14 @@
 # Gazelle OMS - Technical Overview
 
-Snapshot of `Gazelle-back` (API) and `Gazelle-fron` (web app) as of Oct 2026.
+Snapshot of `Gazelle-back` (API) and `Gazelle-fron` (web app) as of Nov 2026.
 This file is the summary. The function-by-function reference is in the five files listed at the bottom.
+A Desktop copy also lives at `~/Desktop/Gazelle-OMS-Technical-Overview.md`.
 
 ---
 
 ## 1. Project brief
 
-**What it is.** An internal order-management and back-office system for Gazelle, an Egyptian footwear brand that sells on Shopify. Every Shopify order (plus manual orders from Instagram, WhatsApp, phone and so on) lands in the OMS. Staff then call the customer to verify it, the warehouse packs it, and it ships via Bosta, a local courier or store pickup. The OMS then tracks the order until it is delivered or comes back as a return, exchange or refund. It is also the stock source of truth: warehouse stock minus held stock is pushed to Shopify as "available". Smaller modules cover finance (COGS, P&L, expenses, journal), manufacturing (factories, purchase orders), HR (employees, attendance, leave, payroll) and analytics dashboards.
+**What it is.** An internal order-management and back-office system for Gazelle, an Egyptian footwear brand that sells on Shopify. Every Shopify order (plus manual orders from Instagram, WhatsApp, phone and so on) lands in the OMS. Staff then call the customer to verify it, the warehouse packs it, and it ships via **Bosta**, **Flextock**, a local courier, or store pickup. The OMS then tracks the order until it is delivered or comes back as a return, exchange or refund. It is also the stock source of truth: warehouse stock minus held stock is pushed to Shopify as "available". Smaller modules cover finance (COGS, P&L, expenses, journal), manufacturing (factories, purchase orders), HR (employees, attendance, leave, payroll) and analytics dashboards.
 
 **Users (3 roles).**
 - `admin`: everything, including finance, users, settings and analytics.
@@ -20,7 +21,7 @@ This file is the summary. The function-by-function reference is in the five file
 |---|---|
 | Frontend | React 19, Vite 8, React Router 7, TanStack Query 5, plain CSS (`global.css`), Recharts, html5-qrcode / BarcodeDetector for scanning. Hosted on Vercel. |
 | Backend | Node 20+, Express 4, Mongoose 8 on MongoDB (replica set, used for transactions), Agenda 5 (Mongo-backed job queue), zod (env and some input), pino, helmet, exceljs, bwip-js (barcodes), sharp, multer. Hosted on the Render free plan. |
-| Integrations | Shopify Admin API (GraphQL and REST, webhooks with HMAC), Bosta API v2 (shipments, CRP/RTO, webhook and polling), Paymob (payment webhook, HMAC-SHA512). |
+| Integrations | Shopify Admin API (GraphQL and REST, webhooks with HMAC), Bosta API v2 (shipments, CRP/RTO, webhook and polling), Flextock External APIs (auth + products + create-order + status poll + cancel/returns; no webhook), Paymob (payment webhook, HMAC-SHA512). |
 
 **Architecture.**
 
@@ -30,11 +31,13 @@ This file is the summary. The function-by-function reference is in the five file
  Paymob --------webhooks--> /webhooks/paymob ----+         |            |               |
                                                            v            v               v
  React SPA (Vercel) --JWT--> /api/v1/* routes -> controllers      MongoDB      Agenda jobs (sync, polling,
-                                                                  (Mongoose)   integrity, OOS release, CRP)
+                                                                  (Mongoose)   integrity, OOS, Flextock poll)
                                                            |
                                                            +--> Shopify Admin API (inventorySetQuantities,
                                                            |    fulfill / cancel orders)
                                                            +--> Bosta API (create SEND / CRP / RTO, track)
+                                                           +--> Flextock API (auth, products, create-order,
+                                                                status poll every 5 min — no webhook)
 ```
 
 - **Backend layering:** `routes` (auth and role guards) -> `controllers` (thin request mapping) -> `services` (business rules, transactions) -> `models`. External APIs sit in `src/integrations/*` and inbound webhooks in `src/webhooks/*`.
@@ -68,9 +71,11 @@ Gazelle-back/
     integrations/
       shopify/                client, catalog/order sync, inventory push, fulfill, write policy
       bosta/                  client, shipments (SEND/CRP/RTO), tracking, returns sync, fees, cities
+      flextock/               client (auth+Bearer), payloads, products, orders, returns, inventory,
+                              address normalizer (Arabic/EN city·area), status map + 5‑min poll
       paymob/                 payment and transaction sync
     webhooks/                 Shopify / Bosta / Paymob routers + HMAC verifiers + Shopify handlers
-    jobs/index.js             all Agenda job definitions and recurring schedules
+    jobs/index.js             all Agenda job definitions and recurring schedules (incl. Flextock poll)
     workers/agendaWorker.js   optional standalone job worker
     utils/                    money, phone, dates, policy/AWB printing, Excel, keep-awake, etc.
 
@@ -109,7 +114,7 @@ There are too many functions to inline here. Each reference file has one table p
 |---|---|
 | [back-core.md](./back-core.md) | `server.js`, `app.js`, config, middleware, constants, all routes + controllers, **data models**, **API endpoints** |
 | [back-services.md](./back-services.md) | every file in `src/services/`, plus order lifecycle and stock model write-ups |
-| [back-integrations.md](./back-integrations.md) | Shopify / Bosta / Paymob integrations, webhooks, jobs, workers, utils, scripts |
+| [back-integrations.md](./back-integrations.md) | Shopify / Bosta / Flextock / Paymob integrations, webhooks, jobs, workers, utils, scripts |
 | [front-pages.md](./front-pages.md) | app shell, auth, API client, hooks, utils, every page, **route/role table**, **API client map** |
 | [front-components.md](./front-components.md) | every component in `src/components/`, UI flows by component |
 
@@ -138,19 +143,20 @@ There are too many functions to inline here. Each reference file has one table p
 
 **D. Fulfillment (pick, pack, ship)**
 1. The stock manager works from `/stock/fulfillment` (`FulfillmentPage`). `fulfillmentApi.pickList` returns the Ready orders, and the scan panel checks SKUs.
-2. **Bosta:** `prepareAwbForOrder` / `createBostaShipmentForOrder` (Agenda job `bosta-create-shipment` or inline) creates the Bosta SEND delivery and prints the AWB. The order moves to `awaiting_bosta_pickup`.
-3. **Local courier:** `pickAndPackOrder` -> `local_shipping`. Later steps are Delivered, partial delivery, or back-from-courier (`LocalShippingActions`).
-4. **Store pickup:** `pickAndPackOrder` -> `delivered`.
-5. **Out of stock:** `markOrderOutOfStock` keeps the hold. `releaseOutOfStockOrdersIfRestocked` and the matching job move orders back to Ready in FIFO order when stock arrives.
+2. **Bosta:** `prepareAwbForOrder` / `createBostaShipmentForOrder` creates the Bosta SEND delivery and prints the AWB. The order moves to `awaiting_bosta_pickup`.
+3. **Flextock:** scan → **Print Flextock policy** (A5, badge `FLEXTOCK`) → **Send to Flextock** (`prepareAwbForOrder` → `ensureFlextockOrderForOrder` → create products if needed → `create-order`) → Confirm. Moves to `awaiting_bosta_pickup` (shared courier-await queue). City/area are normalized to English Flextock names before send.
+4. **Local courier:** `pickAndPackOrder` -> `local_shipping`. Later steps are Delivered, partial delivery, or back-from-courier (`LocalShippingActions`).
+5. **Store pickup:** `pickAndPackOrder` -> `delivered`.
+6. **Out of stock:** `markOrderOutOfStock` keeps the hold. `releaseOutOfStockOrdersIfRestocked` and the matching job move orders back to Ready in FIFO order when stock arrives.
 
-**E. Bosta tracking -> delivered**
-1. `POST /webhooks/bosta` and the polling job (`integrations/bosta/tracking.service`) map the Bosta state through `BostaStatusMapping`, then call `transitionOrderStatus`.
-2. The order moves `picked_up_by_bosta` -> `in_transit` -> `delivered`.
-3. On `delivered`, `buildDeliveryStockEntries` releases the hold and decrements `realStock`. Bosta COD is recorded (`bostaCollectedAmount`).
+**E. Courier tracking -> delivered**
+1. **Bosta:** `POST /webhooks/bosta` and the polling job map the Bosta state through `BostaStatusMapping`, then call `transitionOrderStatus` (`picked_up_by_bosta` → `in_transit` → `delivered`).
+2. **Flextock:** no webhook. Agenda job `flextock-order-states-sync` (every 5 min) calls `/external-integration/order-status/` and maps statuses via `integrations/flextock/states.js`. Manual overrides live in `FlextockActions` (Delivered / Failed / Cancel / Exchange → `back_from_flextock`).
+3. On `delivered`, `buildDeliveryStockEntries` releases the hold and decrements `realStock`. Bosta COD is recorded when applicable.
 
 **F. Returns, RTO and refunds**
-1. A failed delivery or customer return moves to `returning_to_origin`, then `returned_awaiting_receipt` (back at Bosta).
-2. The warehouse scans it in on `/stock/returns` (`ReturnsPage`) -> `confirmReturnedToStock`. This increments `realStock` for sold units or releases the hold for unsold ones.
+1. A failed delivery or customer return moves to `returning_to_origin`, then `returned_awaiting_receipt` (back at Bosta), or for Flextock to `back_from_flextock`.
+2. The warehouse scans it in on `/stock/returns` (`ReturnsPage`, including the **Back from Flextock** tab) -> `confirmReturnedToStock`. This increments `realStock` for sold units or releases the hold for unsold ones.
 3. The order then ends in `returned_to_stock`, `pending_refund`, `cancelled` or `pending_verification` (exchange).
 4. An admin pays pending refunds via `PendingRefundCard` -> `POST /orders/:id/confirm-refund-paid` -> `returned_to_stock`.
 
@@ -180,7 +186,7 @@ There are too many functions to inline here. Each reference file has one table p
 |---|---|
 | Orders | `Order` (central document), `ReportOrder` (same collection, excludes repairs), `OrderStatusHistory`, `Customer` |
 | Catalog and stock | `Product`, `Variant` (`realStock`, `onHoldStock`, `onlineStock`, `cogs`), `InventoryLedger`, `CogsBatch`, `DiscrepancyAlert` |
-| Integrations | `Settings` (singleton, includes Shopify tokens), `BostaStatusMapping`, `BostaReturn`, `PaymobReceived`, `WebhookReceipt` |
+| Integrations | `Settings` (singleton: Shopify tokens + Flextock username/password/key + `integration_source`/`vendor_name` + health), `BostaStatusMapping`, `BostaReturn`, `PaymobReceived`, `WebhookReceipt` |
 | Staff and app | `User`, `Notification` |
 | Finance | `GLAccount`, `JournalEntry`, `BrandExpense`, `MonthlyExpense` |
 | Manufacturing | `Factory`, `PurchaseOrder` |
@@ -202,7 +208,7 @@ There are too many functions to inline here. Each reference file has one table p
 |---|---|---|
 | `/auth` | login, me | public / any |
 | `/orders` | lists, counts, detail, verify, manual/repair create, status, address, exchange items, cancel, returns confirm, refunds, exports | A, OM (some SM) |
-| `/fulfillment` | pick list, AWB, pick & pack, Bosta shipment, local manifest, OOS | A, SM (some OM) |
+| `/fulfillment` | pick list, AWB / Send to Flextock, pick & pack, Bosta shipment, local manifest, OOS | A, SM (some OM) |
 | `/inventory` | variants, catalog, intake, adjust, ledger, on-hold, low stock, discrepancies, Excel import/export | A, SM (read: OM) |
 | `/customers` | list, detail, risk flag, import | A, OM |
 | `/products` | product list, COGS, barcode labels | A (+SM) |
@@ -210,7 +216,7 @@ There are too many functions to inline here. Each reference file has one table p
 | `/accounting` | chart of accounts, journal, expenses, P&L, top products | A |
 | `/manufacturing` | factories, purchase orders, receive | A |
 | `/hr` | employees, attendance, leave, payroll | A |
-| `/users`, `/settings` | staff accounts; Shopify/Bosta settings and status mappings | A |
+| `/users`, `/settings` | staff accounts; Shopify/Bosta/Flextock settings (incl. Save & test Flextock login) and status mappings | A |
 | `/integrations`, `/integrations/shopify` | sync triggers, health, setup | A |
 | `/notifications` | in-app notifications | any |
 | `/reference` | Bosta cities | any |
