@@ -11,6 +11,7 @@ const STOCK_MANAGER_ORDER_STATUSES = new Set([
   'back_from_local_shipping',
   'back_from_pickup',
   'back_from_flextock',
+  'back_from_turuq',
   'in_transit',
   'returning_to_origin',
   'returned_awaiting_receipt',
@@ -151,7 +152,7 @@ export async function getOrder(req, res, next) {
     const { enrichOrderMoneyFields } = await import('../utils/omsCod.js');
     const { enrichBostaFeeFields } = await import('../integrations/bosta/bostaFees.service.js');
     let data = enrichOrderMoneyFields(order);
-    data = await enrichBostaFeeFields(data);
+    data = await enrichBostaFeeFields(data, { refresh: false });
     res.json({ data });
   } catch (err) {
     next(err);
@@ -323,7 +324,7 @@ export async function updateShippingAddress(req, res, next) {
     const order = await Order.findById(req.params.id).populate('customerId');
     if (!order) return res.status(404).json({ error: 'Order not found' });
     if (
-      !['pending_verification', 'no_response', 'verified_ready_for_shipping', 'repaired_shoe', 'out_of_stock', 'awaiting_bosta_pickup'].includes(
+      !['preorder', 'pending_verification', 'no_response', 'verified_ready_for_shipping', 'repaired_shoe', 'out_of_stock', 'awaiting_bosta_pickup'].includes(
         order.internalStatus
       )
     ) {
@@ -355,8 +356,10 @@ export async function updateShippingAddress(req, res, next) {
         // Store pickup exchange allowed
       } else if (order.isReturnOrder && shippingMethod === 'pickup') {
         // Store pickup refund allowed
+      } else if (order.isReturnOrder && shippingMethod === 'turuq') {
+        // Turuq refund pickup — Ready to ship, then Fulfillment sends the refund order.
       } else if (order.isReturnOrder && shippingMethod !== 'bosta' && shippingMethod !== 'local_shipping') {
-        return res.status(400).json({ error: 'Return pickups must use Bosta, Local shipping, or Pickup' });
+        return res.status(400).json({ error: 'Return pickups must use Bosta, Local shipping, Pickup, or Turuq' });
       }
       order.shippingMethod = shippingMethod;
       if (order.isRepairOrder) {
@@ -368,6 +371,8 @@ export async function updateShippingAddress(req, res, next) {
         order.shippingFee = 0;
       } else if (shippingMethod === 'flextock' && prevMethod !== 'flextock') {
         // No Flextock fee table yet — keep staff-set fee or fall back to the default courier rate.
+        if (!(Number(order.shippingFee) > 0)) order.shippingFee = DEFAULT_BOSTA_SHIPPING_FEE;
+      } else if (shippingMethod === 'turuq' && prevMethod !== 'turuq') {
         if (!(Number(order.shippingFee) > 0)) order.shippingFee = DEFAULT_BOSTA_SHIPPING_FEE;
       } else if (shippingMethod === 'bosta' && prevMethod !== 'bosta') {
         const goods = Number(order.totalSellingPrice) || 0;
@@ -422,6 +427,10 @@ export async function updateShippingAddress(req, res, next) {
     if (order.flextockShipmentStatus === 'failed' && !order.flextockOrderCode) {
       order.flextockShipmentStatus = 'none';
       order.flextockShipmentError = null;
+    }
+    if (order.turuqShipmentStatus === 'failed' && !order.turuqOid) {
+      order.turuqShipmentStatus = 'none';
+      order.turuqShipmentError = null;
     }
 
     if (addressChanged) {
@@ -613,6 +622,19 @@ export async function returnFlextockToStock(req, res, next) {
   }
 }
 
+export async function returnTuruqToStock(req, res, next) {
+  try {
+    const order = await orderService.returnTuruqToStock(
+      req.params.id,
+      req.user._id,
+      req.body || {}
+    );
+    res.json({ data: order });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function returnPickupToStock(req, res, next) {
   try {
     const order = await orderService.returnPickupToStock(
@@ -630,6 +652,20 @@ export async function exportPendingRefunds(req, res, next) {
   try {
     const { sendExcel } = await import('../utils/excelExport.js');
     const { buffer, filename } = await orderService.exportPendingRefundsExcel();
+    sendExcel(res, { buffer, filename });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function exportSelectedOrders(req, res, next) {
+  try {
+    const { sendExcel } = await import('../utils/excelExport.js');
+    const { exportSelectedOrdersExcel } = await import('../services/orderExport.service.js');
+    const { buffer, filename } = await exportSelectedOrdersExcel({
+      orderIds: req.body?.orderIds,
+      role: req.user.role,
+    });
     sendExcel(res, { buffer, filename });
   } catch (err) {
     next(err);
@@ -660,6 +696,8 @@ export default {
   partialLocalDelivery,
   returnLocalShippingToStock,
   returnFlextockToStock,
+  returnTuruqToStock,
   returnPickupToStock,
   exportPendingRefunds,
+  exportSelectedOrders,
 };

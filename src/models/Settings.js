@@ -34,6 +34,11 @@ const settingsSchema = new mongoose.Schema(
     /** PDF integration_source / vendor_name — must match the Flextock merchant name. */
     flextockIntegrationSource: String,
     flextockVendorName: String,
+    turuqLastSyncAt: Date,
+    turuqConnectionHealthy: { type: Boolean, default: false },
+    turuqLastError: String,
+    /** Open API key (overrides Render TURUQ_API_KEY when set). Shown once in Turuq dashboard. */
+    turuqApiKey: String,
     defaultLowStockThreshold: { type: Number, default: 5 },
     /** Next sequential number for manual order codes (M-1000, M-1001, …). */
     manualOrderNextSeq: { type: Number },

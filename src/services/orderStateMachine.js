@@ -5,6 +5,8 @@ import { ORDER_STATUSES, TERMINAL_ORDER_STATUSES } from '../constants/index.js';
  * Keys are current status; values are arrays of valid next statuses.
  */
 export const ORDER_TRANSITIONS = {
+  // Manual preorder — wait for SKU restock, then Verify. Staff can cancel while waiting.
+  preorder: ['pending_verification', 'cancelled'],
   pending_verification: ['verified_ready_for_shipping', 'no_response', 'cancelled'],
   // Customer did not answer — can retry call, confirm later, or cancel.
   no_response: ['pending_verification', 'verified_ready_for_shipping', 'cancelled'],
@@ -42,6 +44,7 @@ export const ORDER_TRANSITIONS = {
     'failed_delivery',
     'returning_to_origin',
     'back_from_flextock',
+    'back_from_turuq',
     'verified_ready_for_shipping',
     'repaired_shoe',
     'out_of_stock',
@@ -68,12 +71,14 @@ export const ORDER_TRANSITIONS = {
     'failed_delivery',
     'returning_to_origin',
     'back_from_flextock',
+    'back_from_turuq',
   ],
   in_transit: [
     'delivered',
     'failed_delivery',
     'returning_to_origin',
     'back_from_flextock',
+    'back_from_turuq',
   ],
   // Local / Flextock failed delivery can go straight back when the bag is physically here.
   failed_delivery: [
@@ -82,6 +87,7 @@ export const ORDER_TRANSITIONS = {
     'delivered',
     'back_from_local_shipping',
     'back_from_flextock',
+    'back_from_turuq',
     'returned_to_stock',
   ],
   // Admin confirmed the local courier brought the bag back — warehouse scans on Returns.
@@ -90,6 +96,8 @@ export const ORDER_TRANSITIONS = {
   back_from_pickup: ['returned_to_stock', 'pending_verification', 'cancelled', 'pending_refund'],
   // Admin confirmed the Flextock package is back — warehouse scans on Returns.
   back_from_flextock: ['returned_to_stock', 'pending_verification', 'cancelled', 'pending_refund'],
+  // Admin confirmed the Turuq package is back — warehouse scans on Returns.
+  back_from_turuq: ['returned_to_stock', 'pending_verification', 'cancelled', 'pending_refund'],
   // Warehouse can confirm receipt even if Bosta never flipped to "Back at Bosta".
   returning_to_origin: ['returned_awaiting_receipt', 'returned_to_stock', 'pending_refund'],
   returned_awaiting_receipt: ['returned_to_stock', 'pending_refund'],
@@ -105,6 +113,7 @@ export const ORDER_TRANSITIONS = {
     'back_from_local_shipping',
     'back_from_pickup',
     'back_from_flextock',
+    'back_from_turuq',
     'failed_delivery',
     'in_transit',
   ],

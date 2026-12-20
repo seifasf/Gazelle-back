@@ -52,6 +52,7 @@ import logger from '../utils/logger.js';
 import { assertContactReadyToConfirm } from '../utils/shopifyShippingAddress.js';
 import { classifyInboundInventory } from '../integrations/shopify/inventoryEcho.js';
 import { parseStaffShippingFee, resolveLocalShippingFee } from '../utils/localShippingFee.js';
+import { SOFT_QUEUE_STATUSES, parkedLinesCoveredByStock } from './preorderStock.js';
 
 async function recordStatusChange(
   { orderId, fromStatus, toStatus, source, actorUserId, note },
@@ -545,7 +546,11 @@ export async function verifyOrder(orderId, actorUserId, { outcome, note, shippin
         if (switchedMethod) fresh.shippingFee = LOCAL_SHIPPING_FEE;
       } else if (shippingMethod === 'pickup') {
         fresh.shippingFee = 0;
-      } else if (shippingMethod === 'flextock' && switchedMethod && !(Number(fresh.shippingFee) > 0)) {
+      } else if (
+        (shippingMethod === 'flextock' || shippingMethod === 'turuq')
+        && switchedMethod
+        && !(Number(fresh.shippingFee) > 0)
+      ) {
         fresh.shippingFee = DEFAULT_BOSTA_SHIPPING_FEE;
       }
     }
@@ -620,7 +625,7 @@ export async function cancelOrder(orderId, actorUserId, { reason, note, source =
     throw err;
   }
 
-  const peek = await Order.findById(orderId).select('shippingMethod internalStatus flextockOrderCode');
+  const peek = await Order.findById(orderId).select('shippingMethod internalStatus flextockOrderCode turuqOid');
   if (
     source === 'user_action' &&
     peek?.shippingMethod === 'local_shipping' &&
@@ -647,6 +652,22 @@ export async function cancelOrder(orderId, actorUserId, { reason, note, source =
       reason,
       intent: 'cancel',
       cancelRemote: true,
+    });
+  }
+  if (
+    source === 'user_action' &&
+    peek?.shippingMethod === 'turuq' &&
+    [
+      'awaiting_bosta_pickup',
+      'picked_up_by_bosta',
+      'in_transit',
+      'failed_delivery',
+    ].includes(peek.internalStatus)
+  ) {
+    return returnTuruqToStock(orderId, actorUserId, {
+      note: cancelNote,
+      reason,
+      intent: 'cancel',
     });
   }
 
@@ -698,6 +719,7 @@ export async function cancelOrder(orderId, actorUserId, { reason, note, source =
           'verified_ready_for_shipping',
           'repaired_shoe',
           'out_of_stock',
+          'preorder',
           'local_shipping',
         ];
     if (!cancellable.includes(order.internalStatus)) {
@@ -1172,6 +1194,73 @@ export async function returnFlextockToStock(
 }
 
 /**
+ * Admin confirms the Turuq package is physically back (cancel / fail / exchange collect).
+ * Moves to back_from_turuq — warehouse then scans on Returns (hold stays until scan).
+ * Turuq Open API has no public cancel endpoint; poll will update carrier status separately.
+ */
+export async function returnTuruqToStock(
+  orderId,
+  actorUserId,
+  { note, intent, reason } = {}
+) {
+  const result = await withTransaction(async (session) => {
+    const order = await Order.findById(orderId).session(session);
+    if (!order) {
+      const err = new Error('Order not found');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (order.shippingMethod !== 'turuq') {
+      const err = new Error('Only Turuq orders can return this way');
+      err.statusCode = 400;
+      throw err;
+    }
+    const allowed = [
+      'awaiting_bosta_pickup',
+      'picked_up_by_bosta',
+      'in_transit',
+      'failed_delivery',
+    ];
+    const deliveredCollectBack =
+      order.internalStatus === 'delivered'
+      && (order.isExchangeOrder || order.isReturnOrder);
+    if (!allowed.includes(order.internalStatus) && !deliveredCollectBack) {
+      const err = new Error(
+        'Order must be awaiting / with Turuq courier, Failed delivery, or a delivered Turuq exchange/refund to mark Back from Turuq'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const kind = ['cancel', 'exchange', 'failed', 'refund'].includes(intent) ? intent : 'failed';
+    order.localReturnIntent = kind === 'refund' ? 'failed' : kind;
+    if (kind === 'cancel' && reason) order.cancellationReason = reason;
+    await order.save({ session });
+
+    const staffNote =
+      (typeof note === 'string' && note.trim()) ||
+      (kind === 'cancel'
+        ? 'Cancel — package back from Turuq, scan on Returns'
+        : kind === 'exchange'
+          ? 'Exchange — package back from Turuq, scan on Returns'
+          : deliveredCollectBack || order.isReturnOrder
+            ? 'Collect / refund bag back from Turuq — scan on Returns'
+            : 'Admin confirmed package is back from Turuq — scan on Returns');
+
+    await transitionOrder(
+      order,
+      'back_from_turuq',
+      { source: 'user_action', actorUserId, note: staffNote },
+      session
+    );
+
+    return Order.findById(orderId).session(session);
+  });
+
+  return result;
+}
+
+/**
  * Admin confirms the local courier brought the package back.
  * Moves to back_from_local_shipping — warehouse then scans on Returns (hold stays until scan).
  */
@@ -1304,7 +1393,7 @@ export async function confirmReturnedToStock(
 
     if (!CONFIRMABLE_RETURN_STATUSES.includes(order.internalStatus)) {
       const err = new Error(
-        'Only returning / Back at Bosta / back from local shipping / back from pickup orders can be confirmed into warehouse stock'
+        'Only returning / Back at Bosta / back from local shipping / back from pickup / back from Flextock / back from Turuq orders can be confirmed into warehouse stock'
       );
       err.statusCode = 400;
       throw err;
@@ -1473,7 +1562,8 @@ export async function confirmReturnedToStock(
       allLedgerDocs = [...ledgerDocs, ...extra];
     }
 
-    const localIntent = order.shippingMethod === 'local_shipping' ? order.localReturnIntent : null;
+    const usesBackIntent = ['local_shipping', 'flextock', 'turuq'].includes(order.shippingMethod);
+    const localIntent = usesBackIntent ? order.localReturnIntent : null;
     let nextStatus = 'returned_to_stock';
 
     if (localIntent === 'cancel') {
@@ -1610,7 +1700,11 @@ let oosReleaseChain = Promise.resolve();
 export function releaseOutOfStockOrdersIfRestocked(variantIds, opts) {
   // The stock check runs outside the release transaction, so two concurrent runs (intake +
   // periodic scan) could both hand the same shelf units to different orders. Run one at a time.
-  const run = oosReleaseChain.then(() => releaseOutOfStockOrdersNow(variantIds, opts));
+  const run = oosReleaseChain.then(async () => {
+    const oos = await releaseOutOfStockOrdersNow(variantIds, opts);
+    const preorders = await releasePreorderOrdersNow(variantIds, opts);
+    return { ...oos, preorders };
+  });
   oosReleaseChain = run.catch(() => {});
   return run;
 }
@@ -1680,11 +1774,7 @@ async function releaseOutOfStockOrdersNow(
       const o = await Order.findById(row._id).select('internalStatus').lean();
       if (!o) continue;
       // Soft / terminal — do not treat as shelf competition.
-      if (
-        o.internalStatus === 'out_of_stock' ||
-        o.internalStatus === 'cancelled' ||
-        o.internalStatus === 'returned_to_stock'
-      ) {
+      if (SOFT_QUEUE_STATUSES.has(o.internalStatus)) {
         continue;
       }
       competing += Number(row.net) || 0;
@@ -1776,10 +1866,157 @@ async function releaseOutOfStockOrdersNow(
   return { released, checked: candidates.length };
 }
 
-/** Periodic safety net: re-check every parked OOS order against current warehouse stock. */
+/**
+ * After warehouse stock increases, move Preorder orders to Verify when every line
+ * can be covered. Holds stock at conversion so Verify matches Shopify pending orders.
+ */
+async function releasePreorderOrdersNow(
+  variantIds,
+  { actorUserId = null, note } = {}
+) {
+  const ids = [
+    ...new Set(
+      (variantIds || [])
+        .map((id) => String(id || '').trim())
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    ),
+  ];
+
+  const query = { internalStatus: 'preorder' };
+  if (ids.length) {
+    query['items.variantId'] = { $in: ids.map((id) => new mongoose.Types.ObjectId(id)) };
+  }
+
+  const candidates = await Order.find(query)
+    .sort({ placedAt: 1 })
+    .select('_id items shopifyOrderName');
+
+  if (!candidates.length) return { released: [], checked: 0 };
+
+  const neededVariantIds = [
+    ...new Set(
+      candidates.flatMap((o) => (o.items || []).map((i) => String(i.variantId))).filter(Boolean)
+    ),
+  ];
+  const variants = await Variant.find({ _id: { $in: neededVariantIds } }).select(
+    'realStock onHoldStock sku'
+  );
+  const stockById = new Map(
+    variants.map((v) => [
+      String(v._id),
+      { real: v.realStock ?? 0, hold: Math.max(0, v.onHoldStock ?? 0) },
+    ])
+  );
+
+  const released = [];
+  const releaseNote = note || 'Auto: SKU restocked — preorder moved to Verify';
+
+  async function competingPipelineHold(variantId, excludeOrderId) {
+    const vid = new mongoose.Types.ObjectId(String(variantId));
+    const rows = await InventoryLedger.aggregate([
+      {
+        $match: {
+          variantId: vid,
+          orderId: { $ne: null },
+          ledgerType: { $in: ['on_hold_reserve', 'on_hold_release'] },
+        },
+      },
+      { $group: { _id: '$orderId', net: { $sum: '$quantityDelta' } } },
+      { $match: { net: { $gt: 0 } } },
+    ]);
+    let competing = 0;
+    for (const row of rows) {
+      if (excludeOrderId && String(row._id) === String(excludeOrderId)) continue;
+      const o = await Order.findById(row._id).select('internalStatus').lean();
+      if (!o) continue;
+      if (SOFT_QUEUE_STATUSES.has(o.internalStatus)) continue;
+      competing += Number(row.net) || 0;
+    }
+    return competing;
+  }
+
+  for (const order of candidates) {
+    const lines = order.items || [];
+    if (!lines.length) continue;
+
+    for (const item of lines) {
+      const key = String(item.variantId);
+      const v = await Variant.findById(item.variantId).select('realStock onHoldStock');
+      if (v) {
+        stockById.set(key, {
+          real: v.realStock ?? 0,
+          hold: Math.max(0, v.onHoldStock ?? 0),
+        });
+      }
+    }
+
+    const competingHoldByVariant = new Map();
+    for (const item of lines) {
+      competingHoldByVariant.set(
+        String(item.variantId),
+        await competingPipelineHold(item.variantId, order._id)
+      );
+    }
+    if (!parkedLinesCoveredByStock(lines, stockById, competingHoldByVariant)) continue;
+
+    try {
+      let ledgerDocs = [];
+      const didRelease = await withTransaction(async (session) => {
+        const fresh = await Order.findById(order._id).session(session);
+        if (!fresh || fresh.internalStatus !== 'preorder') return false;
+        ledgerDocs = await ensureOrderStockHeld(fresh._id, fresh.items, session);
+        await transitionOrder(
+          fresh,
+          'pending_verification',
+          {
+            source: 'system',
+            actorUserId,
+            note: releaseNote,
+          },
+          session
+        );
+        return true;
+      });
+      if (didRelease) {
+        await afterLedgerApplied(ledgerDocs, { skipOosAutoRelease: true });
+        released.push(String(order._id));
+        for (const item of lines) {
+          const key = String(item.variantId);
+          const v = await Variant.findById(item.variantId).select('realStock onHoldStock');
+          if (v) {
+            stockById.set(key, {
+              real: v.realStock ?? 0,
+              hold: Math.max(0, v.onHoldStock ?? 0),
+            });
+          }
+        }
+      }
+    } catch (err) {
+      logger.warn(
+        { err: err?.message || err, orderId: String(order._id) },
+        'Failed to auto-move preorder to Verify after restock'
+      );
+    }
+  }
+
+  if (released.length) {
+    logger.info(
+      { released: released.length, variantIds: ids.length ? ids : 'all' },
+      'Auto-moved preorders to Verify after restock'
+    );
+  }
+
+  return { released, checked: candidates.length };
+}
+
+export function releasePreorderOrdersIfRestocked(variantIds, opts) {
+  return releaseOutOfStockOrdersIfRestocked(variantIds, opts);
+}
+
+/** Periodic safety net: re-check every parked OOS / preorder against current warehouse stock. */
 export async function scanOutOfStockOrdersForRelease() {
   return releaseOutOfStockOrdersIfRestocked([], {
-    note: 'Auto: warehouse stock covers order — back to Ready to ship',
+    note: 'Auto: warehouse stock covers order — parked order released',
   });
 }
 
@@ -1800,6 +2037,20 @@ export async function transitionOrderStatus(orderId, toStatus, meta) {
     if (toStatus === 'verified_ready_for_shipping') {
       ledgerDocs = await ensureOrderStockHeld(order._id, order.items, session);
     }
+    if (order.internalStatus === 'preorder' && toStatus === 'pending_verification') {
+      for (const item of order.items || []) {
+        const variant = await Variant.findById(item.variantId).session(session).select('sku realStock');
+        const need = Number(item.quantity) || 0;
+        if (!variant || (Number(variant.realStock) || 0) < need) {
+          const err = new Error(
+            `Preorder still waiting for stock${variant?.sku ? ` (${variant.sku})` : ''}`
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+      ledgerDocs = await ensureOrderStockHeld(order._id, order.items, session);
+    }
 
     await transitionOrder(order, toStatus, meta, session);
     const fresh = await Order.findById(orderId).session(session);
@@ -1807,7 +2058,7 @@ export async function transitionOrderStatus(orderId, toStatus, meta) {
     return fresh;
   });
 
-  if (toStatus === 'delivered' || toStatus === 'verified_ready_for_shipping') {
+  if (toStatus === 'delivered' || toStatus === 'verified_ready_for_shipping' || toStatus === 'pending_verification') {
     await afterLedgerApplied(updated?._ledgerDocs, {
       variantIds: collectVariantIds(updated?._ledgerDocs, updated?.items),
     });
@@ -1826,6 +2077,7 @@ export async function transitionOrderStatus(orderId, toStatus, meta) {
     || toStatus === 'back_from_local_shipping'
     || toStatus === 'back_from_pickup'
     || toStatus === 'back_from_flextock'
+    || toStatus === 'back_from_turuq'
   ) {
     await notifyReturnToOrigin(updated);
   } else if (toStatus === 'delivered') {
@@ -2256,12 +2508,20 @@ export async function createManualOrder({
   returnReason = null,
   returnReasonNote = null,
   refundAmount = null,
+  isPreorder = false,
 }) {
   const exchange = Boolean(isExchangeOrder);
   const customerReturn = Boolean(isReturnOrder);
+  const preorder = isPreorder === true || isPreorder === 'true';
 
   if (exchange && customerReturn) {
     const err = new Error('Choose either Exchange or Return — not both');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (preorder && (exchange || customerReturn)) {
+    const err = new Error('Preorder is only for a new manual order, not exchange or return');
     err.statusCode = 400;
     throw err;
   }
@@ -2482,8 +2742,13 @@ export async function createManualOrder({
       // Store pickup exchange is allowed — hand new pair at counter, then Back from pickup for collect scan.
     } else if (customerReturn && method === 'pickup') {
       // Store pickup refund — customer brings items; Ready to ship → Back from pickup → scan.
-    } else if (customerReturn && method !== 'bosta' && method !== 'local_shipping') {
-      const err = new Error('Return / refund must use Bosta, Local shipping, or Pickup');
+    } else if (
+      customerReturn
+      && method !== 'bosta'
+      && method !== 'local_shipping'
+      && method !== 'turuq'
+    ) {
+      const err = new Error('Return / refund must use Bosta, Local shipping, Pickup, or Turuq');
       err.statusCode = 400;
       throw err;
     }
@@ -2497,6 +2762,7 @@ export async function createManualOrder({
 
     const isPickup = method === 'pickup' && !exchange && !customerReturn;
     const localReturnPickup = customerReturn && method === 'local_shipping';
+    const turuqReturnPickup = customerReturn && method === 'turuq';
     const pickupReturnOrExchange = (exchange || customerReturn) && method === 'pickup';
     const now = new Date();
 
@@ -2506,8 +2772,11 @@ export async function createManualOrder({
     // - Local / Pickup refund → Ready to ship (then Back from local / Back from pickup)
     // - optional ship-after date → still Ready (stock held) but hidden from pick until that day
     let initialStatus = 'verified_ready_for_shipping';
-    if (customerReturn && !localReturnPickup && !pickupReturnOrExchange) {
+    if (customerReturn && !localReturnPickup && !turuqReturnPickup && !pickupReturnOrExchange) {
       initialStatus = 'returning_to_origin';
+    }
+    if (preorder) {
+      initialStatus = 'preorder';
     }
     // Enrich collect lines with SKU/title/price from variants + prior order so refund payout is accurate.
     let normalizedReturnItems = [];
@@ -2590,7 +2859,7 @@ export async function createManualOrder({
         customerId: customerDoc._id,
         shippingAddress: finalShippingAddress,
         internalStatus: initialStatus,
-        verifiedAt: now,
+        verifiedAt: preorder ? undefined : now,
         deliveredAt: undefined,
         closedAt: undefined,
         isCreatorOrder: exchange || customerReturn ? false : Boolean(isCreatorOrder),
@@ -2600,6 +2869,7 @@ export async function createManualOrder({
         exchangeCreditAmount: exchange ? exchangeCreditAmount : 0,
         skipCollectRestock: exchange ? Boolean(priorOrder.skipCollectRestock) : false,
         isReturnOrder: customerReturn,
+        isPreorder: preorder,
         returnFromOrderId: customerReturn ? priorOrder._id : undefined,
         returnReason: exchange || customerReturn ? (returnReason || 'other') : undefined,
         returnReasonNote:
@@ -2650,9 +2920,11 @@ export async function createManualOrder({
             note: customerReturn
               ? localReturnPickup
                 ? 'Return / refund auto-verified · Ready to ship · Local courier pickup · COD 0'
-                : pickupReturnOrExchange
-                  ? 'Return / refund auto-verified · Ready to ship · Store pickup · print Gazelle policy · then Back from pickup'
-                  : 'Return / refund auto-verified · Returning to Warehouse · Bosta CRP · COD 0'
+                : turuqReturnPickup
+                  ? 'Return / refund auto-verified · Ready to ship · Turuq refund pickup · COD 0'
+                  : pickupReturnOrExchange
+                    ? 'Return / refund auto-verified · Ready to ship · Store pickup · print Gazelle policy · then Back from pickup'
+                    : 'Return / refund auto-verified · Returning to Warehouse · Bosta CRP · COD 0'
               : isPickup
                 ? 'Pickup auto-verified · Ready to ship · print Gazelle policy on Fulfillment'
                 : exchange
@@ -2661,7 +2933,9 @@ export async function createManualOrder({
                     : `Exchange auto-verified · Ready to ship · upgrade EGP ${total} + shipping EGP ${finalShippingFee} · ${method === 'local_shipping' ? 'Local courier' : method === 'pickup' ? 'Store pickup · print Gazelle policy' : 'Bosta EXCHANGE'}`
                   : shipDelay
                     ? `Manual order auto-verified · Ready to ship after ${shipDelay.ymd}${delayNoteText ? ` — ${delayNoteText}` : ''}`
-                    : 'Manual order auto-verified · Ready to ship',
+                    : preorder
+                      ? 'Manual preorder · waiting for SKU stock · will move to Verify when restocked'
+                      : 'Manual order auto-verified · Ready to ship',
             actorUserId,
           },
         ],
@@ -2669,8 +2943,8 @@ export async function createManualOrder({
       { session }
     );
 
-    if (customerReturn) {
-      // Inbound only — no warehouse hold. Stock increments when confirmed in warehouse.
+    if (customerReturn || preorder) {
+      // Return: inbound only. Preorder: wait without holding stock until SKUs restock.
     } else {
       // Ready to ship (normal, creator, exchange, local, pickup, Bosta).
       const ledgerDocs = await reserveStockForOrder(order._id, orderItems, session);
@@ -2687,16 +2961,20 @@ export async function createManualOrder({
         note: customerReturn
           ? localReturnPickup
             ? `Return pickup from ${manualSource} (for ${priorLabel}) · Local courier · Ready to ship · COD 0`
-            : pickupReturnOrExchange
-              ? `Return pickup from ${manualSource} (for ${priorLabel}) · Store pickup · Ready to ship · COD 0`
-              : `Return pickup from ${manualSource} (for ${priorLabel}) · Returning to Warehouse · COD 0`
+            : turuqReturnPickup
+              ? `Return pickup from ${manualSource} (for ${priorLabel}) · Turuq · Ready to ship · COD 0`
+              : pickupReturnOrExchange
+                ? `Return pickup from ${manualSource} (for ${priorLabel}) · Store pickup · Ready to ship · COD 0`
+                : `Return pickup from ${manualSource} (for ${priorLabel}) · Returning to Warehouse · COD 0`
           : isPickup
             ? `Pickup from ${manualSource} · Ready to ship`
             : exchange
               ? exchangeCreditAmount > 0
                 ? `Exchange from ${manualSource} (for ${priorLabel}) · Ready to ship · credit EGP ${exchangeCreditAmount} · shipping EGP ${finalShippingFee}${method === 'pickup' ? ' · Store pickup' : ''}`
                 : `Exchange from ${manualSource} (for ${priorLabel}) · Ready to ship · upgrade EGP ${total} + shipping EGP ${finalShippingFee}${method === 'pickup' ? ' · Store pickup' : ''}`
-              : `Manual order from ${manualSource} · Ready to ship`,
+              : preorder
+                ? `Manual preorder from ${manualSource} · waiting for stock`
+                : `Manual order from ${manualSource} · Ready to ship`,
       },
       session
     );
@@ -2729,7 +3007,11 @@ export async function createManualOrder({
   // Local / pickup return pickups are Ready to ship — notify stock like other ready orders.
   if (
     manualOrder.isReturnOrder
-    && (manualOrder.shippingMethod === 'local_shipping' || manualOrder.shippingMethod === 'pickup')
+    && (
+      manualOrder.shippingMethod === 'local_shipping'
+      || manualOrder.shippingMethod === 'pickup'
+      || manualOrder.shippingMethod === 'turuq'
+    )
     && manualOrder.internalStatus === 'verified_ready_for_shipping'
   ) {
     try {
@@ -2746,6 +3028,7 @@ export async function createManualOrder({
     && manualOrder.shippingMethod !== 'local_shipping'
     && manualOrder.shippingMethod !== 'pickup'
     && manualOrder.shippingMethod !== 'flextock'
+    && manualOrder.shippingMethod !== 'turuq'
   ) {
     try {
       const { ensureBostaDeliveryForOrder } = await import('./fulfillment.service.js');
@@ -2759,6 +3042,21 @@ export async function createManualOrder({
     const refreshed = await Order.findById(manualOrder._id)
       .populate('customerId')
       .populate('returnFromOrderId', 'shopifyOrderId shopifyOrderName internalStatus shippingFee')
+      .populate('items.variantId', 'title color size imageUrl sku realStock onHoldStock');
+    if (refreshed) return refreshed;
+  }
+
+  // If the SKU is already on the shelf, skip the wait and send the preorder to Verify.
+  if (manualOrder.isPreorder && manualOrder.internalStatus === 'preorder') {
+    await releaseOutOfStockOrdersIfRestocked(
+      (manualOrder.items || []).map((i) => i.variantId?._id || i.variantId).filter(Boolean),
+      {
+        actorUserId,
+        note: 'Auto: SKU already in stock — preorder moved to Verify',
+      }
+    );
+    const refreshed = await Order.findById(manualOrder._id)
+      .populate('customerId')
       .populate('items.variantId', 'title color size imageUrl sku realStock onHoldStock');
     if (refreshed) return refreshed;
   }
@@ -3193,6 +3491,10 @@ export async function listOrders({
       { shopifyOrderName: regex },
       { bostaTrackingNumber: regex },
       { bostaDeliveryId: regex },
+      { flextockOrderCode: regex },
+      { flextockTrackingNumber: regex },
+      { turuqOid: regex },
+      { turuqTrackingNumber: regex },
       { 'shippingAddress.fullName': regex },
       { 'shippingAddress.phone': regex },
       { 'shippingAddress.city': regex },
@@ -3209,6 +3511,10 @@ export async function listOrders({
         { shopifyOrderName: hashRegex },
         { bostaTrackingNumber: digitsRegex },
         { bostaDeliveryId: digitsRegex },
+        { flextockOrderCode: digitsRegex },
+        { flextockTrackingNumber: digitsRegex },
+        { turuqOid: digitsRegex },
+        { turuqTrackingNumber: digitsRegex },
         { 'items.sku': digitsRegex }
       );
     }
@@ -3390,6 +3696,7 @@ export async function processDelayCallbacksDue() {
 
 const DISCOUNT_PERCENTS = [5, 10, 15, 20, 25, 30];
 const DISCOUNTABLE_STATUSES = [
+  'preorder',
   'pending_verification',
   'no_response',
   'verified_ready_for_shipping',
@@ -3732,6 +4039,7 @@ export default {
   partialLocalDelivery,
   returnLocalShippingToStock,
   returnFlextockToStock,
+  returnTuruqToStock,
   returnPickupToStock,
   confirmReturnedToStock,
   confirmRefundPaid,
@@ -3743,6 +4051,7 @@ export default {
   stockIntakeBatch,
   setRealStockBatch,
   releaseOutOfStockOrdersIfRestocked,
+  releasePreorderOrdersIfRestocked,
   scanOutOfStockOrdersForRelease,
   createManualOrder,
   routeBostaReturnPickup,

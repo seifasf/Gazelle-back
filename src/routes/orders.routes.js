@@ -26,6 +26,11 @@ router.get(
   requireRoles('admin', 'orders_manager'),
   ordersController.exportPendingRefunds
 );
+router.post(
+  '/export',
+  requireRoles('admin', 'orders_manager', 'stock_manager'),
+  ordersController.exportSelectedOrders
+);
 router.post('/bulk-verify', requireRoles('admin', 'orders_manager'), ordersController.bulkVerifyOrders);
 router.get('/:id', requireRoles('admin', 'orders_manager', 'stock_manager'), ordersController.getOrder);
 router.get(
@@ -51,6 +56,11 @@ router.post(
   '/:id/flextock-return-to-stock',
   requireRoles('admin', 'orders_manager'),
   ordersController.returnFlextockToStock
+);
+router.post(
+  '/:id/turuq-return-to-stock',
+  requireRoles('admin', 'orders_manager'),
+  ordersController.returnTuruqToStock
 );
 router.post(
   '/:id/pickup-return-to-stock',

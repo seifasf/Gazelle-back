@@ -66,6 +66,7 @@ describe('confirmReturnStockEffect', () => {
       'back_from_local_shipping',
       'back_from_pickup',
       'back_from_flextock',
+      'back_from_turuq',
     ]);
   });
 });

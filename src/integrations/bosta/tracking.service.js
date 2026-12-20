@@ -1,6 +1,7 @@
 import Order from '../../models/Order.js';
 import BostaStatusMapping from '../../models/BostaStatusMapping.js';
 import { getDelivery } from './shipments.service.js';
+import { isBostaConfigured } from './client.js';
 import { bostaLookupKey, pickLiveBostaUpdate } from './liveWebhookUpdate.js';
 import orderService from '../../services/order.service.js';
 import logger from '../../utils/logger.js';
@@ -476,7 +477,8 @@ export async function loadLiveBostaUpdate({ deliveryId, payload }) {
   return update;
 }
 
-export async function pollStuckOrders(thresholdHours = 2) {
+export async function pollStuckOrders(thresholdHours = 2, { limit = 100 } = {}) {
+  if (!isBostaConfigured()) return [];
   const cutoff = new Date(Date.now() - thresholdHours * 60 * 60 * 1000);
   const stuck = await Order.find({
     bostaDeliveryId: { $exists: true, $ne: null },
@@ -498,7 +500,7 @@ export async function pollStuckOrders(thresholdHours = 2) {
     ],
   })
     .sort({ bostaLastPolledAt: 1, _id: 1 })
-    .limit(100);
+    .limit(limit);
 
   const results = [];
   for (const order of stuck) {

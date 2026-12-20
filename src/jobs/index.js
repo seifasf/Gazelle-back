@@ -6,6 +6,11 @@ import {
 } from '../integrations/bosta/tracking.service.js';
 import { syncBostaReturns } from '../integrations/bosta/returns.service.js';
 import { syncOrderStatesFromBosta } from '../integrations/bosta/orderStates.service.js';
+import { isBostaConfigured } from '../integrations/bosta/client.js';
+import {
+  BOSTA_POLL,
+  linkedBostaCourierQuery,
+} from '../integrations/bosta/pollPolicy.js';
 import { syncCatalog } from '../integrations/shopify/sync.service.js';
 import { importShopifyOrdersSince } from '../integrations/shopify/setup.service.js';
 import InventoryLedger from '../models/InventoryLedger.js';
@@ -131,20 +136,31 @@ export function registerJobs(agenda) {
   });
 
   agenda.define(JOB_NAMES.BOSTA_POLLING_FALLBACK, async () => {
+    if (!isBostaConfigured()) return { skipped: true, reason: 'not_configured' };
+    const openCourier = await Order.countDocuments(linkedBostaCourierQuery());
+    if (!openCourier) return { skipped: true, reason: 'no_open_bosta_shipments' };
     const settings = await Settings.findOne({ key: 'global' });
     // Default 2h — webhooks often miss when APP_URL is wrong; poll keeps states live.
     const hours = settings?.bostaPollingThresholdHours || 2;
-    return pollStuckOrders(hours);
+    return pollStuckOrders(hours, { limit: BOSTA_POLL.fallbackLimit });
   });
 
   agenda.define(JOB_NAMES.BOSTA_ORDER_STATES_SYNC, async () => {
-    const result = await syncOrderStatesFromBosta({ limit: 200, prioritizeCourier: true });
+    if (!isBostaConfigured()) return { skipped: true, reason: 'not_configured' };
+    const openCourier = await Order.countDocuments(linkedBostaCourierQuery());
+    if (!openCourier) return { skipped: true, reason: 'no_open_bosta_shipments' };
+    const result = await syncOrderStatesFromBosta({
+      limit: BOSTA_POLL.statesLimit,
+      prioritizeCourier: true,
+      courierActiveOnly: true,
+    });
     logger.info(result, 'Scheduled Bosta order-states sync finished');
     return result;
   });
 
   agenda.define(JOB_NAMES.BOSTA_RETURNS_SYNC, async () => {
-    const result = await syncBostaReturns({ maxPages: 60 });
+    if (!isBostaConfigured()) return { skipped: true, reason: 'not_configured' };
+    const result = await syncBostaReturns({ maxPages: BOSTA_POLL.returnsMaxPages });
     logger.info(result, 'Scheduled Bosta returns sync finished');
     return result;
   });
@@ -155,6 +171,15 @@ export function registerJobs(agenda) {
     const { syncFlextockOrderStates } = await import('../integrations/flextock/sync.service.js');
     const result = await syncFlextockOrderStates({ limit: 80 });
     logger.info(result, 'Scheduled Flextock order-states sync finished');
+    return result;
+  });
+
+  agenda.define(JOB_NAMES.TURUQ_ORDER_STATES_SYNC, async () => {
+    const { isTuruqConfigured } = await import('../integrations/turuq/client.js');
+    if (!(await isTuruqConfigured())) return { skipped: true, reason: 'not_configured' };
+    const { syncTuruqOrderStates } = await import('../integrations/turuq/sync.service.js');
+    const result = await syncTuruqOrderStates({ limit: 80 });
+    logger.info(result, 'Scheduled Turuq order-states sync finished');
     return result;
   });
 
@@ -182,8 +207,8 @@ export function registerJobs(agenda) {
   agenda.define(JOB_NAMES.RELEASE_OUT_OF_STOCK, async () => {
     const orderService = await import('../services/order.service.js');
     const result = await orderService.scanOutOfStockOrdersForRelease();
-    if (result?.released?.length) {
-      logger.info(result, 'Scheduled OOS auto-release finished');
+    if (result?.released?.length || result?.preorders?.released?.length) {
+      logger.info(result, 'Scheduled OOS / preorder auto-release finished');
     }
     return result;
   });
@@ -251,24 +276,41 @@ export async function replayUnprocessedWebhooks({ limit = 50 } = {}) {
   return { replayed, scanned: receipts.length };
 }
 
-export async function scheduleRecurringJobs(agenda) {
-  await agenda.every('1 hour', JOB_NAMES.SHOPIFY_CATALOG_SYNC);
-  await agenda.every('5 minutes', JOB_NAMES.SHOPIFY_ORDERS_SYNC);
-  // Keep courier statuses (awaiting / in transit / delivered) fresh from Bosta.
-  await agenda.every('3 minutes', JOB_NAMES.BOSTA_ORDER_STATES_SYNC);
-  await agenda.every('15 minutes', JOB_NAMES.BOSTA_POLLING_FALLBACK);
-  await agenda.every('30 minutes', JOB_NAMES.BOSTA_RETURNS_SYNC);
+const RECURRING_JOBS = [
+  ['1 hour', JOB_NAMES.SHOPIFY_CATALOG_SYNC],
+  ['5 minutes', JOB_NAMES.SHOPIFY_ORDERS_SYNC],
+  // Live Bosta courier orders only — webhooks still apply immediately.
+  [BOSTA_POLL.statesEvery, JOB_NAMES.BOSTA_ORDER_STATES_SYNC],
+  [BOSTA_POLL.fallbackEvery, JOB_NAMES.BOSTA_POLLING_FALLBACK],
+  [BOSTA_POLL.returnsEvery, JOB_NAMES.BOSTA_RETURNS_SYNC],
   // Flextock has no webhook in the External APIs guide — poll open flextock orders.
-  await agenda.every('5 minutes', JOB_NAMES.FLEXTOCK_ORDER_STATES_SYNC);
-  await agenda.every('24 hours', JOB_NAMES.CHECK_RESTOCK_NEEDED);
-  await agenda.every('24 hours', JOB_NAMES.CHECK_SLOW_MOVERS);
+  ['5 minutes', JOB_NAMES.FLEXTOCK_ORDER_STATES_SYNC],
+  // Turuq Open API has no webhook yet — poll open Turuq orders.
+  ['5 minutes', JOB_NAMES.TURUQ_ORDER_STATES_SYNC],
+  ['24 hours', JOB_NAMES.CHECK_RESTOCK_NEEDED],
+  ['24 hours', JOB_NAMES.CHECK_SLOW_MOVERS],
   // ~08:00 Cairo daily (cron uses server local; also safe to run every day morning window)
-  await agenda.every('0 5 * * *', JOB_NAMES.ORDER_DELAY_CALLBACKS);
+  ['0 5 * * *', JOB_NAMES.ORDER_DELAY_CALLBACKS],
   // Catch OOS orders as soon as warehouse stock covers them (returns / intake / count).
-  await agenda.every('5 minutes', JOB_NAMES.RELEASE_OUT_OF_STOCK);
+  ['5 minutes', JOB_NAMES.RELEASE_OUT_OF_STOCK],
   // Keep hold field ↔ ledger ↔ terminal orders aligned (stock puzzle).
-  await agenda.every('15 minutes', JOB_NAMES.STOCK_INTEGRITY);
-  await agenda.every('10 minutes', JOB_NAMES.REPLAY_WEBHOOKS);
+  ['15 minutes', JOB_NAMES.STOCK_INTEGRITY],
+  ['10 minutes', JOB_NAMES.REPLAY_WEBHOOKS],
+];
+
+export async function scheduleRecurringJobs(agenda) {
+  const names = RECURRING_JOBS.map(([, name]) => name);
+  // Drop previous repeating rows so a restart cannot stack extra Bosta pollers,
+  // and so the slower Bosta intervals replace the old 3 / 15 / 30 minute jobs.
+  await agenda.cancel({
+    name: { $in: names },
+    repeatInterval: { $exists: true, $nin: [null, ''] },
+  });
+
+  for (const [interval, name] of RECURRING_JOBS) {
+    const skipImmediate = String(name).startsWith('bosta-');
+    await agenda.every(interval, name, {}, skipImmediate ? { skipImmediate: true } : undefined);
+  }
   logger.info('Agenda recurring jobs scheduled');
 }
 

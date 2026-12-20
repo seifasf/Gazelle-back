@@ -107,6 +107,20 @@ const orderSchema = new mongoose.Schema(
     },
     flextockShipmentError: String,
     flextockSyncedAt: Date,
+    /** Turuq OID returned by POST /orders/integration (and refund/exchange). */
+    turuqOid: { type: String, index: true },
+    turuqIntegratorId: { type: Number, index: true },
+    turuqOrderType: { type: String, enum: ['outbound', 'return', 'exchange', 'refund'] },
+    turuqOrderStatus: String,
+    turuqTrackingNumber: String,
+    turuqPaymentStatus: String,
+    turuqShipmentStatus: {
+      type: String,
+      enum: ['none', 'queued', 'creating', 'created', 'failed'],
+      default: 'none',
+    },
+    turuqShipmentError: String,
+    turuqSyncedAt: Date,
     /** Live Bosta invoice breakdown (from calculator or delivery API). */
     bostaFeeBreakdown: {
       shippingFee: { type: Number, min: 0 },
@@ -193,6 +207,8 @@ const orderSchema = new mongoose.Schema(
      * Excluded from sales reports (see ReportOrder).
      */
     isRepairOrder: { type: Boolean, default: false, index: true },
+    /** Manual preorder — waits in Preorder until every SKU is restocked, then Verify. */
+    isPreorder: { type: Boolean, default: false, index: true },
     repairItemName: { type: String, trim: true, maxlength: 200 },
     repairNote: { type: String, trim: true, maxlength: 500 },
     returnFromOrderId: { type: mongoose.Schema.Types.ObjectId, ref: 'Order', index: true },
@@ -249,6 +265,7 @@ const orderSchema = new mongoose.Schema(
 orderSchema.index({ internalStatus: 1, placedAt: 1 });
 orderSchema.index({ internalStatus: 1, bostaLastPolledAt: 1 });
 orderSchema.index({ shippingMethod: 1, flextockOrderCode: 1, flextockSyncedAt: 1 });
+orderSchema.index({ shippingMethod: 1, turuqOid: 1, turuqSyncedAt: 1 });
 orderSchema.index({ 'items.variantId': 1, internalStatus: 1 });
 orderSchema.index({ placedAt: 1 });
 orderSchema.index({ deliveredAt: 1, internalStatus: 1 });

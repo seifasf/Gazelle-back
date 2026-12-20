@@ -14,5 +14,7 @@ router.post('/shopify/sync', settingsController.forceShopifySync);
 router.post('/bosta/sync-states', settingsController.forceBostaStatesSync);
 router.post('/flextock/sync-states', settingsController.forceFlextockStatesSync);
 router.post('/flextock/test', settingsController.testFlextockAuth);
+router.post('/turuq/sync-states', settingsController.forceTuruqStatesSync);
+router.post('/turuq/test', settingsController.testTuruqAuth);
 
 export default router;

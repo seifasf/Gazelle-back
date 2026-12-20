@@ -9,6 +9,12 @@ import {
   resetFlextockCredentialCache,
   cleanFlextockSecret,
 } from '../integrations/flextock/client.js';
+import {
+  isTuruqConfigured,
+  testTuruqConnection,
+  resetTuruqCredentialCache,
+  cleanTuruqSecret,
+} from '../integrations/turuq/client.js';
 import { getAgenda } from '../config/agenda.js';
 import { JOB_NAMES } from '../constants/index.js';
 import { maskSecret } from '../integrations/shopify/credentials.js';
@@ -23,11 +29,13 @@ function sanitizeSettings(settings) {
   if (obj.flextockUsername) obj.flextockUsernameMasked = maskSecret(obj.flextockUsername);
   if (obj.flextockPassword) obj.flextockPasswordMasked = maskSecret(obj.flextockPassword);
   if (obj.flextockApiKey) obj.flextockApiKeyMasked = maskSecret(obj.flextockApiKey);
+  if (obj.turuqApiKey) obj.turuqApiKeyMasked = maskSecret(obj.turuqApiKey);
   delete obj.shopifyAccessToken;
   delete obj.shopifyWebhookSecret;
   delete obj.shopifyClientSecret;
   delete obj.flextockPassword;
   delete obj.flextockApiKey;
+  delete obj.turuqApiKey;
   // Keep flextockUsername for the form default (merchant username is not a high-risk secret).
   return obj;
 }
@@ -52,6 +60,7 @@ export async function getSettings(req, res, next) {
         bostaStatusMappings: mappings,
         bostaConfigured: isBostaConfigured(),
         flextockConfigured: await isFlextockConfigured(),
+        turuqConfigured: await isTuruqConfigured(),
       },
     });
   } catch (err) {
@@ -72,6 +81,7 @@ export async function updateSettings(req, res, next) {
       flextockApiKey,
       flextockIntegrationSource,
       flextockVendorName,
+      turuqApiKey,
     } = req.body;
     const patch = {
       shopifyLocationId,
@@ -95,6 +105,9 @@ export async function updateSettings(req, res, next) {
     if (flextockVendorName !== undefined) {
       patch.flextockVendorName = String(flextockVendorName || '').trim() || null;
     }
+    if (turuqApiKey !== undefined && String(turuqApiKey).trim() !== '') {
+      patch.turuqApiKey = cleanTuruqSecret(turuqApiKey) || null;
+    }
     const settings = await Settings.findOneAndUpdate(
       { key: 'global' },
       { $set: patch },
@@ -106,6 +119,9 @@ export async function updateSettings(req, res, next) {
       || flextockApiKey !== undefined
     ) {
       resetFlextockCredentialCache();
+    }
+    if (turuqApiKey !== undefined) {
+      resetTuruqCredentialCache();
     }
     res.json({ data: sanitizeSettings(settings) });
   } catch (err) {
@@ -253,6 +269,62 @@ export async function testFlextockAuth(req, res, next) {
   }
 }
 
+export async function forceTuruqStatesSync(req, res, next) {
+  try {
+    if (!(await isTuruqConfigured())) {
+      return res.status(503).json({
+        error:
+          'Turuq is not configured yet. Set TURUQ_API_KEY on Render (or paste the key in Settings → Turuq), then retry.',
+      });
+    }
+    const { syncTuruqOrderStates } = await import('../integrations/turuq/sync.service.js');
+    const agenda = getAgenda();
+    await agenda.now(JOB_NAMES.TURUQ_ORDER_STATES_SYNC, {});
+    const quick = await syncTuruqOrderStates({ limit: 80 }).catch((err) => ({
+      error: err.message,
+    }));
+    res.json({ queued: true, job: JOB_NAMES.TURUQ_ORDER_STATES_SYNC, quick });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function testTuruqAuth(req, res, next) {
+  try {
+    const { turuqApiKey } = req.body || {};
+    if (turuqApiKey !== undefined && String(turuqApiKey).trim() !== '') {
+      await Settings.findOneAndUpdate(
+        { key: 'global' },
+        { $set: { turuqApiKey: cleanTuruqSecret(turuqApiKey) || null } },
+        { upsert: true }
+      );
+      resetTuruqCredentialCache();
+    }
+
+    const result = await testTuruqConnection();
+    await Settings.findOneAndUpdate(
+      { key: 'global' },
+      {
+        $set: {
+          turuqLastSyncAt: new Date(),
+          turuqConnectionHealthy: Boolean(result.ok),
+          turuqLastError: result.ok ? null : (result.error || 'Turuq auth failed'),
+        },
+      },
+      { upsert: true }
+    );
+    if (!result.ok) {
+      return res.status(result.configured ? 502 : 503).json({
+        error: result.error || 'Turuq auth failed',
+        data: result,
+      });
+    }
+    res.json({ data: result });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export default {
   getSettings,
   updateSettings,
@@ -261,4 +333,6 @@ export default {
   forceBostaStatesSync,
   forceFlextockStatesSync,
   testFlextockAuth,
+  forceTuruqStatesSync,
+  testTuruqAuth,
 };

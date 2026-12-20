@@ -111,6 +111,7 @@ function assertBostaShipable(order) {
     order.shippingMethod === 'pickup'
     || order.shippingMethod === 'local_shipping'
     || order.shippingMethod === 'flextock'
+    || order.shippingMethod === 'turuq'
   ) {
     const err = new Error('This order does not use Bosta shipping');
     err.statusCode = 400;
@@ -139,6 +140,21 @@ function assertFlextockShipable(order) {
   if (!order.shippingAddress?.line1 || !String(order.shippingAddress?.city || '').trim()) {
     const err = new Error(
       'Order is missing street or city. Open the order, fix the shipping address, then retry Flextock.'
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function assertTuruqShipable(order) {
+  if (order.shippingMethod !== 'turuq') {
+    const err = new Error('This order does not use Turuq shipping');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!order.shippingAddress?.line1 || !String(order.shippingAddress?.city || '').trim()) {
+    const err = new Error(
+      'Order is missing street or city. Open the order, fix the shipping address, then retry Turuq.'
     );
     err.statusCode = 400;
     throw err;
@@ -375,6 +391,7 @@ function isBostaReturnPickup(order) {
     && order.shippingMethod !== 'local_shipping'
     && order.shippingMethod !== 'pickup'
     && order.shippingMethod !== 'flextock'
+    && order.shippingMethod !== 'turuq'
   );
 }
 
@@ -547,6 +564,177 @@ export async function createFlextockShipmentForOrder(orderId, actorUserId) {
   };
 }
 
+/**
+ * Create (or reuse) the Turuq outbound / exchange / refund order. Does NOT change internalStatus.
+ * API key stays optional until TURUQ_API_KEY is set on Render or pasted in Settings.
+ */
+export async function ensureTuruqOrderForOrder(orderId, actorUserId) {
+  const { isTuruqConfigured } = await import('../integrations/turuq/client.js');
+  const { createTuruqOrder } = await import('../integrations/turuq/orders.service.js');
+
+  let order = await Order.findById(orderId).populate('customerId');
+  if (!order) {
+    const err = new Error('Order not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  assertTuruqShipable(order);
+
+  if (!(await isTuruqConfigured())) {
+    const err = new Error(
+      'Turuq is not configured yet. Set TURUQ_API_KEY on Render (or paste the key in Settings → Turuq), then retry.'
+    );
+    err.statusCode = 503;
+    throw err;
+  }
+
+  if (order.turuqOid && order.turuqShipmentStatus === 'created') {
+    if (actorUserId && !order.assignedStockManagerId) {
+      order.assignedStockManagerId = actorUserId;
+      await order.save();
+    }
+    return {
+      orderCode: order.turuqOid,
+      oid: order.turuqOid,
+      trackingNumber: order.turuqTrackingNumber || order.turuqOid,
+      trackingUrl: null,
+      orderId,
+      created: false,
+    };
+  }
+
+  const claimed = await Order.findOneAndUpdate(
+    {
+      _id: orderId,
+      shippingMethod: 'turuq',
+      $or: [
+        { turuqShipmentStatus: { $nin: ['creating'] } },
+        { turuqShipmentStatus: null },
+        { turuqShipmentStatus: { $exists: false } },
+      ],
+    },
+    {
+      $set: {
+        turuqShipmentStatus: 'creating',
+        turuqShipmentError: null,
+        ...(actorUserId ? { assignedStockManagerId: actorUserId } : {}),
+      },
+    },
+    { new: true }
+  ).populate('customerId');
+
+  if (!claimed) {
+    for (let i = 0; i < 10; i += 1) {
+      await sleep(500);
+      const fresh = await Order.findById(orderId).select(
+        'turuqOid turuqTrackingNumber turuqShipmentStatus turuqShipmentError'
+      );
+      if (fresh?.turuqOid && fresh.turuqShipmentStatus === 'created') {
+        return {
+          orderCode: fresh.turuqOid,
+          oid: fresh.turuqOid,
+          trackingNumber: fresh.turuqTrackingNumber || fresh.turuqOid,
+          trackingUrl: null,
+          orderId,
+          created: false,
+        };
+      }
+      if (fresh?.turuqShipmentStatus === 'failed') {
+        const err = new Error(fresh.turuqShipmentError || 'Turuq order create failed');
+        err.statusCode = 502;
+        throw err;
+      }
+    }
+    const err = new Error('Turuq order is already being created — retry in a moment');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  try {
+    const result = await createTuruqOrder(claimed, claimed.customerId);
+    const saved = await Order.findByIdAndUpdate(
+      orderId,
+      {
+        $set: {
+          turuqOid: result.oid || result.orderCode,
+          turuqIntegratorId: result.integratorId || undefined,
+          turuqOrderType: claimed.isReturnOrder ? 'refund' : claimed.isExchangeOrder ? 'exchange' : 'outbound',
+          turuqOrderStatus: result.orderStatus || undefined,
+          turuqTrackingNumber: result.trackingNumber || result.oid || undefined,
+          turuqShipmentStatus: 'created',
+          turuqShipmentError: null,
+          turuqSyncedAt: new Date(),
+        },
+      },
+      { new: true }
+    );
+    if (!saved?.turuqOid) {
+      const err = new Error('Turuq order created but could not be saved — contact admin');
+      err.statusCode = 500;
+      throw err;
+    }
+    return {
+      orderCode: saved.turuqOid,
+      oid: saved.turuqOid,
+      trackingNumber: saved.turuqTrackingNumber || saved.turuqOid,
+      trackingUrl: null,
+      orderId,
+      created: result.created !== false,
+    };
+  } catch (error) {
+    await Order.findByIdAndUpdate(orderId, {
+      $set: {
+        turuqShipmentStatus: 'failed',
+        turuqShipmentError: error.message,
+      },
+    });
+    logger.error({ err: error.message, orderId }, 'Turuq order create failed');
+    throw error;
+  }
+}
+
+export async function prepareTuruqForOrder(orderId, actorUserId) {
+  const shipment = await ensureTuruqOrderForOrder(orderId, actorUserId);
+  const order = await Order.findById(orderId).select('internalStatus');
+  if (FULFILLMENT_READY_STATUSES.includes(order?.internalStatus)) {
+    await orderService.transitionOrderStatus(orderId, 'awaiting_bosta_pickup', {
+      source: 'user_action',
+      actorUserId,
+      note: shipment.created
+        ? 'Turuq order created — awaiting warehouse / courier'
+        : 'Turuq order confirmed — awaiting warehouse / courier',
+    });
+  }
+  return {
+    url: null,
+    orderCode: shipment.orderCode,
+    deliveryId: shipment.orderCode,
+    trackingNumber: shipment.trackingNumber,
+    orderId,
+    created: shipment.created,
+    carrier: 'turuq',
+  };
+}
+
+export async function createTuruqShipmentForOrder(orderId, actorUserId) {
+  const shipment = await ensureTuruqOrderForOrder(orderId, actorUserId);
+  const order = await Order.findById(orderId).select('internalStatus');
+  if (FULFILLMENT_READY_STATUSES.includes(order?.internalStatus)) {
+    await orderService.transitionOrderStatus(orderId, 'awaiting_bosta_pickup', {
+      source: 'system',
+      actorUserId,
+      note: shipment.created
+        ? 'Turuq order created — awaiting warehouse / courier'
+        : 'Turuq order confirmed — awaiting warehouse / courier',
+    });
+  }
+  return {
+    orderCode: shipment.orderCode,
+    trackingNumber: shipment.trackingNumber,
+    orderId,
+  };
+}
+
 async function moveBostaReturnToReturning(orderId, actorUserId) {
   await orderService.transitionOrderStatus(orderId, 'returning_to_origin', {
     source: 'user_action',
@@ -559,6 +747,9 @@ export async function prepareAwbForOrder(orderId, actorUserId) {
   const methodOrder = await Order.findById(orderId).select('shippingMethod');
   if (methodOrder?.shippingMethod === 'flextock') {
     return prepareFlextockForOrder(orderId, actorUserId);
+  }
+  if (methodOrder?.shippingMethod === 'turuq') {
+    return prepareTuruqForOrder(orderId, actorUserId);
   }
 
   const shipment = await ensureBostaDeliveryForOrder(orderId, actorUserId);
@@ -710,6 +901,27 @@ export async function pickAndPackOrder(orderId, actorUserId) {
       };
     } catch (error) {
       const err = new Error(error.message || 'Failed to create Flextock order');
+      err.statusCode = error.statusCode || 502;
+      err.stockWarnings = [];
+      throw err;
+    }
+  }
+
+  if (order.shippingMethod === 'turuq') {
+    try {
+      const shipment = await createTuruqShipmentForOrder(orderId, actorUserId);
+      return {
+        queued: false,
+        turuq: true,
+        awaitingPickup: true,
+        orderId,
+        orderCode: shipment.orderCode,
+        deliveryId: shipment.orderCode,
+        trackingNumber: shipment.trackingNumber,
+        stockWarnings: [],
+      };
+    } catch (error) {
+      const err = new Error(error.message || 'Failed to create Turuq order');
       err.statusCode = error.statusCode || 502;
       err.stockWarnings = [];
       throw err;
@@ -1034,7 +1246,7 @@ export async function markOrderOutOfStock(orderId, actorUserId, { note, lines } 
 
 export async function getShipmentStatus(orderId) {
   const order = await Order.findById(orderId).select(
-    'bostaShipmentStatus bostaShipmentError bostaDeliveryId bostaTrackingNumber flextockShipmentStatus flextockShipmentError flextockOrderCode flextockTrackingNumber flextockTrackingUrl flextockOrderStatus internalStatus shippingMethod localShippingNote localShippingMarkedAt'
+    'bostaShipmentStatus bostaShipmentError bostaDeliveryId bostaTrackingNumber flextockShipmentStatus flextockShipmentError flextockOrderCode flextockTrackingNumber flextockTrackingUrl flextockOrderStatus turuqShipmentStatus turuqShipmentError turuqOid turuqTrackingNumber turuqOrderStatus turuqPaymentStatus internalStatus shippingMethod localShippingNote localShippingMarkedAt'
   );
   if (!order) {
     const err = new Error('Order not found');
@@ -1053,6 +1265,21 @@ export async function getShipmentStatus(orderId) {
       orderStatus: order.internalStatus,
       shippingMethod: order.shippingMethod,
       carrier: 'flextock',
+    };
+  }
+  if (order.shippingMethod === 'turuq') {
+    return {
+      status: order.turuqShipmentStatus,
+      error: order.turuqShipmentError,
+      deliveryId: order.turuqOid,
+      orderCode: order.turuqOid,
+      trackingNumber: order.turuqTrackingNumber || order.turuqOid,
+      trackingUrl: null,
+      carrierStatus: order.turuqOrderStatus,
+      paymentStatus: order.turuqPaymentStatus,
+      orderStatus: order.internalStatus,
+      shippingMethod: order.shippingMethod,
+      carrier: 'turuq',
     };
   }
   return {
@@ -1074,11 +1301,14 @@ export async function getAwbForOrder(orderId) {
     order?.shippingMethod === 'local_shipping'
     || order?.shippingMethod === 'pickup'
     || order?.shippingMethod === 'flextock'
+    || order?.shippingMethod === 'turuq'
   ) {
     const err = new Error(
       order?.shippingMethod === 'flextock'
         ? 'Flextock orders do not use a Bosta AWB — open the Flextock tracking link instead'
-        : 'This shipping method does not have a Bosta AWB'
+        : order?.shippingMethod === 'turuq'
+          ? 'Turuq orders do not use a Bosta AWB — print the Gazelle A5 policy instead'
+          : 'This shipping method does not have a Bosta AWB'
     );
     err.statusCode = 400;
     throw err;
@@ -1165,10 +1395,13 @@ export default {
   pickAndPackOrder,
   ensureBostaDeliveryForOrder,
   ensureFlextockOrderForOrder,
+  ensureTuruqOrderForOrder,
   prepareAwbForOrder,
   prepareFlextockForOrder,
+  prepareTuruqForOrder,
   createBostaShipmentForOrder,
   createFlextockShipmentForOrder,
+  createTuruqShipmentForOrder,
   getPickList,
   markOrderOutOfStock,
   getShipmentStatus,

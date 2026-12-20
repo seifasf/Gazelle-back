@@ -41,6 +41,8 @@ const envSchema = z.object({
     .transform((v) => v === 'true'),
   /** Only used when FLEXTOCK_REQUIRES_SELF_DELIVERY=true (PDF shipment_data.courier_name_code). */
   FLEXTOCK_SELF_COURIER_CODE: z.string().optional(),
+  TURUQ_API_KEY: z.string().optional(),
+  TURUQ_API_BASE_URL: z.string().default('https://api.turuq.co/api/v1'),
   PAYMOB_API_KEY: z.string().optional(),
   PAYMOB_PUBLIC_KEY: z.string().optional(),
   PAYMOB_SECRET_KEY: z.string().optional(),

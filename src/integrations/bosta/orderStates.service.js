@@ -3,6 +3,7 @@ import '../../models/Customer.js';
 import { bostaRequest, isBostaConfigured } from './client.js';
 import { getDelivery } from './shipments.service.js';
 import { processBostaStatusUpdate } from './tracking.service.js';
+import { BOSTA_COURIER_ACTIVE_STATUSES } from './pollPolicy.js';
 import logger from '../../utils/logger.js';
 
 /** Foreign channels (old Woo store, etc.) must never auto-link onto Gazelle Shopify orders. */
@@ -139,25 +140,21 @@ async function linkAndSyncOrder(order, delivery, note) {
 }
 
 /** Courier-active OMS statuses — keep these freshest from Bosta. */
-const COURIER_ACTIVE_STATUSES = [
-  'awaiting_bosta_pickup',
-  'picked_up_by_bosta',
-  'in_transit',
-  'failed_delivery',
-  'returning_to_origin',
-];
+const COURIER_ACTIVE_STATUSES = BOSTA_COURIER_ACTIVE_STATUSES;
 
 /**
  * Pull live Bosta states into OMS orders (already-linked shipments only).
  *
- * @param {{ limit?: number, since?: Date|string|null, prioritizeCourier?: boolean }} opts
+ * @param {{ limit?: number, since?: Date|string|null, prioritizeCourier?: boolean, courierActiveOnly?: boolean }} opts
  *   since — when set, only OMS orders placed on/after this date.
  *   prioritizeCourier — refresh awaiting/in-transit/etc. first (default true).
+ *   courierActiveOnly — scheduled poll: skip delivered / historical linked orders.
  */
 export async function syncOrderStatesFromBosta({
   limit = 200,
   since = null,
   prioritizeCourier = true,
+  courierActiveOnly = false,
 } = {}) {
   if (!isBostaConfigured()) {
     return { skipped: 'bosta_not_configured' };
@@ -182,7 +179,9 @@ export async function syncOrderStatesFromBosta({
       { bostaDeliveryId: { $exists: true, $ne: null } },
       { bostaTrackingNumber: { $exists: true, $ne: null } },
     ],
-    internalStatus: { $nin: ['cancelled', 'returned_to_stock'] },
+    internalStatus: courierActiveOnly
+      ? { $in: COURIER_ACTIVE_STATUSES }
+      : { $nin: ['cancelled', 'returned_to_stock'] },
   };
   if (sinceOk) linkedBase.placedAt = { $gte: sinceOk };
 
@@ -205,7 +204,7 @@ export async function syncOrderStatesFromBosta({
 
     const remaining = Math.max(0, limit - courier.length);
     let rest = [];
-    if (remaining > 0) {
+    if (remaining > 0 && !courierActiveOnly) {
       const courierIds = courier.map((o) => o._id);
       rest = await Order.find({
         ...linkedBase,

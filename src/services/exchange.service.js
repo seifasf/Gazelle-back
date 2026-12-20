@@ -2,11 +2,12 @@ import Order from '../models/Order.js';
 import Variant from '../models/Variant.js';
 import { withTransaction } from '../utils/transaction.js';
 import { applyLedgerEntries, netOrderLedgerQty } from './inventory.service.js';
-import { syncShopifySellableAfterLedger } from './order.service.js';
+import { syncShopifySellableAfterLedger, releaseOutOfStockOrdersIfRestocked } from './order.service.js';
 import { refreshOrderOfferFlag } from './offerOrder.service.js';
 import { orderHasOfferItems } from '../utils/offerOrder.js';
 
 const EDITABLE = [
+  'preorder',
   'pending_verification',
   'no_response',
   'verified_ready_for_shipping',
@@ -42,6 +43,7 @@ function totalUnits(order) {
  * Uses the order's own ledger net, so a release never takes holds that belong to other orders.
  */
 async function rebalanceOrderHolds(order, variantIds, actorUserId, session) {
+  if (order.internalStatus === 'preorder') return [];
   const entries = [];
   for (const vid of new Set(variantIds.map(String))) {
     const target = (order.items || [])
@@ -114,7 +116,7 @@ export async function processExchange(orderId, actorUserId, { fromItemId, toVari
     }
 
     const available = newVariant.realStock - newVariant.onHoldStock;
-    if (available < item.quantity) {
+    if (order.internalStatus !== 'preorder' && available < item.quantity) {
       const err = new Error('Insufficient stock for exchange variant');
       err.statusCode = 409;
       throw err;
@@ -149,6 +151,14 @@ export async function processExchange(orderId, actorUserId, { fromItemId, toVari
   });
 
   await syncShopifySellableAfterLedger(result.ledgerDocs);
+  if (result.order.internalStatus === 'preorder') {
+    await releaseOutOfStockOrdersIfRestocked(
+      (result.order.items || []).map((i) => i.variantId),
+      { actorUserId, note: 'Auto: preorder SKUs in stock after item edit — moved to Verify' }
+    );
+    const Order = (await import('../models/Order.js')).default;
+    return (await Order.findById(orderId)) || result.order;
+  }
   return result.order;
 }
 
@@ -228,6 +238,14 @@ export async function removeOrderItem(orderId, actorUserId, { itemId, note, quan
   });
 
   await syncShopifySellableAfterLedger(result.ledgerDocs);
+  if (result.order.internalStatus === 'preorder') {
+    await releaseOutOfStockOrdersIfRestocked(
+      (result.order.items || []).map((i) => i.variantId),
+      { actorUserId, note: 'Auto: preorder SKUs in stock after item edit — moved to Verify' }
+    );
+    const Order = (await import('../models/Order.js')).default;
+    return (await Order.findById(orderId)) || result.order;
+  }
   return result.order;
 }
 
@@ -273,7 +291,7 @@ export async function addOrderItem(orderId, actorUserId, { variantId, quantity =
     }
 
     const available = (Number(variant.realStock) || 0) - (Number(variant.onHoldStock) || 0);
-    if (available < qty) {
+    if (order.internalStatus !== 'preorder' && available < qty) {
       const err = new Error(`Insufficient stock for ${variant.sku} (available ${Math.max(0, available)})`);
       err.statusCode = 409;
       throw err;
@@ -312,6 +330,14 @@ export async function addOrderItem(orderId, actorUserId, { variantId, quantity =
   });
 
   await syncShopifySellableAfterLedger(result.ledgerDocs);
+  if (result.order.internalStatus === 'preorder') {
+    await releaseOutOfStockOrdersIfRestocked(
+      (result.order.items || []).map((i) => i.variantId),
+      { actorUserId, note: 'Auto: preorder SKUs in stock after item edit — moved to Verify' }
+    );
+    const Order = (await import('../models/Order.js')).default;
+    return (await Order.findById(orderId)) || result.order;
+  }
   return result.order;
 }
 

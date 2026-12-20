@@ -39,7 +39,7 @@ export async function createRepairOrder({
   if (!Number.isFinite(total) || total < 0) throw badRequest('Total amount must be 0 or more');
 
   const method = shippingMethod || 'bosta';
-  if (!SHIPPING_METHODS.includes(method)) throw badRequest('Choose Bosta, Local shipping, or Pickup');
+  if (!SHIPPING_METHODS.includes(method)) throw badRequest('Choose Bosta, Turuq, Local shipping, or Pickup');
 
   const address = shippingAddress || {};
   if (method !== 'pickup' && (!String(address.line1 || '').trim() || !String(address.city || '').trim())) {
@@ -48,7 +48,16 @@ export async function createRepairOrder({
 
   const source = MANUAL_ORDER_SOURCES.includes(manualSource) ? manualSource : 'other';
   const note = typeof repairNote === 'string' ? repairNote.trim().slice(0, 500) : '';
-  const methodLabel = method === 'pickup' ? 'Store pickup' : method === 'local_shipping' ? 'Local courier' : 'Bosta';
+  const methodLabel =
+    method === 'pickup'
+      ? 'Store pickup'
+      : method === 'local_shipping'
+        ? 'Local courier'
+        : method === 'turuq'
+          ? 'Turuq'
+          : method === 'flextock'
+            ? 'Flextock'
+            : 'Bosta';
 
   const created = await withTransaction(async (session) => {
     const ref = await allocateManualOrderRef(session);

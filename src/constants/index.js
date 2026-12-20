@@ -1,6 +1,7 @@
 export const USER_ROLES = ['admin', 'orders_manager', 'stock_manager'];
 
 export const ORDER_STATUSES = [
+  'preorder',
   'pending_verification',
   'verified_ready_for_shipping',
   /** Repair order: shoe repaired in-house, waiting for Fulfillment (no stock). */
@@ -12,6 +13,8 @@ export const ORDER_STATUSES = [
   'back_from_pickup',
   /** Package physically back from Flextock — warehouse scans on Returns. */
   'back_from_flextock',
+  /** Package physically back from Turuq — warehouse scans on Returns. */
+  'back_from_turuq',
   'in_transit',
   'delivered',
   'out_of_stock',
@@ -48,6 +51,7 @@ export const STATUS_SOURCES = [
   'shopify_import',
   'bosta_webhook',
   'flextock_poll',
+  'turuq_poll',
   'user_action',
   'system',
 ];
@@ -82,7 +86,7 @@ export const MANUAL_ORDER_SOURCES = [
   'other',
 ];
 
-export const SHIPPING_METHODS = ['bosta', 'flextock', 'local_shipping', 'pickup'];
+export const SHIPPING_METHODS = ['bosta', 'flextock', 'turuq', 'local_shipping', 'pickup'];
 
 /** Fixed courier fee for Gazelle local shipping (EGP). */
 export const LOCAL_SHIPPING_FEE = 95;
@@ -111,6 +115,7 @@ export const JOB_NAMES = {
   BOSTA_ORDER_STATES_SYNC: 'bosta-order-states-sync',
   BOSTA_RETURNS_SYNC: 'bosta-returns-sync',
   FLEXTOCK_ORDER_STATES_SYNC: 'flextock-order-states-sync',
+  TURUQ_ORDER_STATES_SYNC: 'turuq-order-states-sync',
   CHECK_RESTOCK_NEEDED: 'check-restock-needed',
   CHECK_SLOW_MOVERS: 'check-slow-movers',
   SHOPIFY_ORDERS_SYNC: 'shopify-orders-sync',

@@ -4,9 +4,11 @@ import Order from '../models/Order.js';
 import { getShopifyStatus } from '../integrations/shopify/setup.service.js';
 import { isBostaConfigured } from '../integrations/bosta/client.js';
 import { isFlextockConfigured } from '../integrations/flextock/client.js';
+import { isTuruqConfigured } from '../integrations/turuq/client.js';
 import { bostaWebhookUrl } from '../integrations/bosta/webhookPayload.js';
 import { config } from '../config/index.js';
 import { ORDERS_PLACED_FROM_YMD } from '../constants/index.js';
+import { maskSecret } from '../integrations/shopify/credentials.js';
 
 function ordersCutoff() {
   return new Date(`${ORDERS_PLACED_FROM_YMD}T00:00:00+03:00`);
@@ -24,6 +26,7 @@ export async function getIntegrationHealth() {
     paymobWebhookLast,
     failedShipments,
     failedFlextockShipments,
+    failedTuruqShipments,
     pendingVerify,
     noResponse,
     readyToShip,
@@ -35,6 +38,7 @@ export async function getIntegrationHealth() {
     WebhookReceipt.findOne({ source: 'paymob' }).sort({ createdAt: -1 }).select('createdAt'),
     Order.countDocuments({ bostaShipmentStatus: 'failed', placedAt: { $gte: since } }),
     Order.countDocuments({ flextockShipmentStatus: 'failed', placedAt: { $gte: since } }),
+    Order.countDocuments({ turuqShipmentStatus: 'failed', placedAt: { $gte: since } }),
     Order.countDocuments({ internalStatus: 'pending_verification', placedAt: { $gte: since } }),
     Order.countDocuments({ internalStatus: 'no_response', placedAt: { $gte: since } }),
     Order.countDocuments({ internalStatus: 'verified_ready_for_shipping', placedAt: { $gte: since } }),
@@ -73,6 +77,14 @@ export async function getIntegrationHealth() {
         ? `${String(settings.flextockUsername).slice(0, 2)}••••`
         : null,
     },
+    turuq: {
+      configured: await isTuruqConfigured(),
+      healthy: settings?.turuqConnectionHealthy ?? false,
+      lastSyncAt: settings?.turuqLastSyncAt || null,
+      lastError: settings?.turuqLastError || null,
+      failedShipments: failedTuruqShipments,
+      keyMasked: settings?.turuqApiKey ? maskSecret(settings.turuqApiKey) : null,
+    },
     paymob: {
       configured: Boolean(config.PAYMOB_HMAC_SECRET || config.PAYMOB_API_KEY),
       apiConfigured: Boolean(config.PAYMOB_API_KEY),
@@ -88,6 +100,7 @@ export async function getIntegrationHealth() {
       inTransit,
       failedShipments,
       failedFlextockShipments,
+      failedTuruqShipments,
     },
   };
 }

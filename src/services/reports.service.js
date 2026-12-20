@@ -282,14 +282,9 @@ async function codLeftToCollect({ from, to }) {
 /** Bosta returns in range (synced cache) — used for executive return-rate %. */
 async function bostaReturnCountForRange({ from, to }) {
   try {
-    const { syncBostaReturns, bostaReturnsForRange } = await import(
+    const { bostaReturnsForRange } = await import(
       '../integrations/bosta/returns.service.js'
     );
-    await Promise.race([
-      syncBostaReturns({ from, to, maxPages: 30 }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Bosta returns sync timeout')), 10000)),
-    ]).catch((err) => logger.warn({ err }, 'Bosta returns sync for return-rate skipped'));
-
     const bosta = await bostaReturnsForRange({ from, to });
     return {
       count: bosta.linkedCount ?? 0,
@@ -675,7 +670,7 @@ async function deliveryPerformanceForRange({ from, to }) {
       isReturnOrder: { $ne: true },
       deliveredAt: { $exists: false },
       internalStatus: {
-        $in: ['returning_to_origin', 'returned_awaiting_receipt', 'returned_to_stock', 'back_from_local_shipping', 'back_from_flextock'],
+        $in: ['returning_to_origin', 'returned_awaiting_receipt', 'returned_to_stock', 'back_from_local_shipping', 'back_from_flextock', 'back_from_turuq'],
       },
       lastStatusUpdateAt: { $gte: from, $lte: to },
     }),
@@ -721,7 +716,7 @@ async function deliveryPerformanceForRange({ from, to }) {
           isReturnOrder: { $ne: true },
           deliveredAt: { $exists: false },
           internalStatus: {
-            $in: ['returning_to_origin', 'returned_awaiting_receipt', 'returned_to_stock', 'back_from_local_shipping', 'back_from_flextock'],
+            $in: ['returning_to_origin', 'returned_awaiting_receipt', 'returned_to_stock', 'back_from_local_shipping', 'back_from_flextock', 'back_from_turuq'],
           },
           lastStatusUpdateAt: { $gte: from, $lte: to },
         },
@@ -1319,7 +1314,7 @@ function ordersPlacedCutoff() {
 
 async function warehouseReturnsSnapshot() {
   const cutoff = ordersPlacedCutoff();
-  const openStatuses = ['returning_to_origin', 'returned_awaiting_receipt', 'back_from_local_shipping', 'back_from_flextock'];
+  const openStatuses = ['returning_to_origin', 'returned_awaiting_receipt', 'back_from_local_shipping', 'back_from_flextock', 'back_from_turuq'];
   const [returningToOrigin, backAtBosta, backFromLocal, openExchanges] = await Promise.all([
     Order.countDocuments({ placedAt: { $gte: cutoff }, internalStatus: 'returning_to_origin' }),
     Order.countDocuments({ placedAt: { $gte: cutoff }, internalStatus: 'returned_awaiting_receipt' }),
@@ -1415,7 +1410,7 @@ async function buildDashboardCore(range, preset) {
                             'returned_awaiting_receipt',
                             'returned_to_stock',
                             'back_from_local_shipping',
-                            'back_from_flextock',
+                            'back_from_flextock', 'back_from_turuq',
                           ],
                         ],
                       },
@@ -1513,7 +1508,7 @@ async function buildDashboardCore(range, preset) {
                             'returned_awaiting_receipt',
                             'returned_to_stock',
                             'back_from_local_shipping',
-                            'back_from_flextock',
+                            'back_from_flextock', 'back_from_turuq',
                           ],
                         ],
                       },
@@ -1540,7 +1535,7 @@ async function buildDashboardCore(range, preset) {
                             'returned_awaiting_receipt',
                             'returned_to_stock',
                             'back_from_local_shipping',
-                            'back_from_flextock',
+                            'back_from_flextock', 'back_from_turuq',
                           ],
                         ],
                       },
