@@ -53,6 +53,8 @@ import { assertContactReadyToConfirm } from '../utils/shopifyShippingAddress.js'
 import { classifyInboundInventory } from '../integrations/shopify/inventoryEcho.js';
 import { parseStaffShippingFee, resolveLocalShippingFee } from '../utils/localShippingFee.js';
 import { SOFT_QUEUE_STATUSES, parkedLinesCoveredByStock } from './preorderStock.js';
+import { resolveManualOrderCreateRouting } from '../utils/manualOrderRouting.js';
+import { shouldQueuePendingRefund } from '../utils/pendingRefundQueue.js';
 
 async function recordStatusChange(
   { orderId, fromStatus, toStatus, source, actorUserId, note },
@@ -1571,21 +1573,13 @@ export async function confirmReturnedToStock(
     } else if (localIntent === 'exchange') {
       nextStatus = 'pending_verification';
     } else {
-      let priorPaymentMethod = null;
       let priorDoc = null;
       if (order.returnFromOrderId || order.exchangeFromOrderId) {
         const priorId = order.returnFromOrderId || order.exchangeFromOrderId;
         priorDoc = await Order.findById(priorId).session(session);
-        priorPaymentMethod = priorDoc?.paymentMethod;
       }
-      const isCod = order.paymentMethod === 'cod' || priorPaymentMethod === 'cod';
-      const isRefundOrder = Boolean(order.isReturnOrder);
-      const isExchangeWithCredit = Boolean(
-        order.isExchangeOrder &&
-        (Number(order.exchangeCreditAmount) > 0 || Number(order.refundAmount) > 0)
-      );
 
-      if ((isRefundOrder || isExchangeWithCredit) && isCod && !order.refundPaid) {
+      if (shouldQueuePendingRefund(order)) {
         nextStatus = 'pending_refund';
         const resolved = computeCustomerRefundAmount(order, priorDoc);
         if (resolved > 0) order.refundAmount = resolved;
@@ -2769,15 +2763,16 @@ export async function createManualOrder({
     // Manual orders skip call-center verify:
     // - normal / exchange / local / bosta / customer pickup → Ready to ship
     // - Bosta refund / return → Returning to Warehouse (CRP inbound)
-    // - Local / Pickup refund → Ready to ship (then Back from local / Back from pickup)
+    // - Local refund → Back from local shipping (skip Fulfillment) → scan → Pending refund
+    // - Pickup / Turuq refund → Ready to ship (then Back from pickup / Back from Turuq)
+    // - Local exchange still Ready to ship so warehouse packs the new pair
     // - optional ship-after date → still Ready (stock held) but hidden from pick until that day
-    let initialStatus = 'verified_ready_for_shipping';
-    if (customerReturn && !localReturnPickup && !turuqReturnPickup && !pickupReturnOrExchange) {
-      initialStatus = 'returning_to_origin';
-    }
-    if (preorder) {
-      initialStatus = 'preorder';
-    }
+    const { initialStatus, localReturnIntent } = resolveManualOrderCreateRouting({
+      preorder,
+      customerReturn,
+      exchange,
+      shippingMethod: method,
+    });
     // Enrich collect lines with SKU/title/price from variants + prior order so refund payout is accurate.
     let normalizedReturnItems = [];
     if (Array.isArray(bostaReturnItems) && bostaReturnItems.length) {
@@ -2870,6 +2865,7 @@ export async function createManualOrder({
         skipCollectRestock: exchange ? Boolean(priorOrder.skipCollectRestock) : false,
         isReturnOrder: customerReturn,
         isPreorder: preorder,
+        ...(localReturnIntent ? { localReturnIntent } : {}),
         returnFromOrderId: customerReturn ? priorOrder._id : undefined,
         returnReason: exchange || customerReturn ? (returnReason || 'other') : undefined,
         returnReasonNote:
@@ -2919,7 +2915,7 @@ export async function createManualOrder({
             outcome: 'confirmed',
             note: customerReturn
               ? localReturnPickup
-                ? 'Return / refund auto-verified · Ready to ship · Local courier pickup · COD 0'
+                ? 'Return / refund auto-verified · Back from local shipping · scan on Returns · then Pending refund · COD 0'
                 : turuqReturnPickup
                   ? 'Return / refund auto-verified · Ready to ship · Turuq refund pickup · COD 0'
                   : pickupReturnOrExchange
@@ -2960,7 +2956,7 @@ export async function createManualOrder({
         actorUserId,
         note: customerReturn
           ? localReturnPickup
-            ? `Return pickup from ${manualSource} (for ${priorLabel}) · Local courier · Ready to ship · COD 0`
+            ? `Return pickup from ${manualSource} (for ${priorLabel}) · Local courier · Back from local shipping · scan on Returns · COD 0`
             : turuqReturnPickup
               ? `Return pickup from ${manualSource} (for ${priorLabel}) · Turuq · Ready to ship · COD 0`
               : pickupReturnOrExchange
@@ -3004,12 +3000,12 @@ export async function createManualOrder({
       /* non-blocking */
     }
   }
-  // Local / pickup return pickups are Ready to ship — notify stock like other ready orders.
+  // Pickup / Turuq return pickups are Ready to ship — notify stock like other ready orders.
+  // Local refunds skip Fulfillment and wait on Returns.
   if (
     manualOrder.isReturnOrder
     && (
-      manualOrder.shippingMethod === 'local_shipping'
-      || manualOrder.shippingMethod === 'pickup'
+      manualOrder.shippingMethod === 'pickup'
       || manualOrder.shippingMethod === 'turuq'
     )
     && manualOrder.internalStatus === 'verified_ready_for_shipping'
@@ -3022,7 +3018,7 @@ export async function createManualOrder({
   }
 
   // Bosta refund pickups only: create CRP (type 25, COD 0) immediately.
-  // Local / pickup returns skip Bosta — then Back from local / Back from pickup → scan.
+  // Local / pickup returns skip Bosta. Local refunds start on Back from local; pickup then Back from pickup → scan.
   if (
     manualOrder.isReturnOrder
     && manualOrder.shippingMethod !== 'local_shipping'
@@ -3916,7 +3912,7 @@ export async function exportPendingRefundsExcel() {
     internalStatus: 'pending_refund',
   })
     .select(
-      'shopifyOrderName shopifyOrderId manualOrderNumber isExchangeOrder isReturnOrder deliveredAt refundAmount exchangeCreditAmount totalSellingPrice returnReasonNote verificationLog bostaReturnItems items shippingAddress customerId'
+      'shopifyOrderName shopifyOrderId manualOrderNumber isExchangeOrder isReturnOrder deliveredAt refundAmount exchangeCreditAmount totalSellingPrice returnReasonNote verificationLog bostaReturnItems items shippingAddress customerId paymentMethod'
     )
     .populate('customerId', 'fullName phone')
     .populate({
@@ -4010,6 +4006,7 @@ export async function exportPendingRefundsExcel() {
     { header: 'Note', key: 'note', width: 40 },
     { header: 'Returned', key: 'returned', width: 48 },
     { header: 'Refund amount (EGP)', key: 'amount', width: 18 },
+    { header: 'Payment', key: 'payment', width: 12 },
   ];
   styleHeaderRow(sheet);
 
@@ -4022,6 +4019,7 @@ export async function exportPendingRefundsExcel() {
       note: resolveNote(order) || 'No note',
       returned: returnedLabel(order),
       amount: computeCustomerRefundAmount(order) || 0,
+      payment: order.paymentMethod === 'online' ? 'Online' : 'COD',
     });
   }
 

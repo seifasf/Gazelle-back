@@ -171,9 +171,9 @@ const orderSchema = new mongoose.Schema(
     },
     returnReasonNote: { type: String, maxlength: 500 },
     /**
-     * Cash refund tracking for COD returns and exchanges with customer credit.
-     * When package is received in warehouse, COD orders move to pending_refund.
-     * Admin confirms payout before order moves to returned_to_stock.
+     * Refund tracking for COD and online returns, plus exchanges with customer credit.
+     * When the package is received in warehouse, those orders move to pending_refund.
+     * Admin confirms payout before the order moves to returned_to_stock.
      */
     refundAmount: { type: Number, min: 0, default: 0 },
     refundPaid: { type: Boolean, default: false, index: true },
