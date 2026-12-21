@@ -643,15 +643,37 @@ function daysBetween(from, to) {
   return h == null ? null : h / 24;
 }
 
+function sourceDeliveryStats(row) {
+  const ordersMade = row?.ordersMade || 0;
+  const delivered = row?.delivered || 0;
+  return {
+    ordersMade,
+    delivered,
+    successRate: ordersMade > 0 ? pct(delivered, ordersMade) : null,
+  };
+}
+
 /**
- * Delivery success + transit times for the selected range (OMS + Bosta statuses).
- * Success = delivered ÷ (delivered + failed + refused/RTO returns).
+ * Delivery performance for the selected range.
+ * Success = delivered sales orders ÷ those orders placed in the range, split Shopify vs manual.
+ * Failed / refused / transit stay operational counts for orders that closed in the range.
  */
 async function deliveryPerformanceForRange({ from, to }) {
+  const placedSalesMatch = {
+    placedAt: { $gte: from, $lte: to },
+    isReturnOrder: { $ne: true },
+    isExchangeOrder: { $ne: true },
+    $or: [
+      { orderSource: { $in: ['shopify', 'manual'] } },
+      { orderSource: { $exists: false } },
+      { orderSource: null },
+    ],
+  };
   const [
     delivered,
     failed,
     refusedReturns,
+    placedBySource,
     transitOrders,
     deliveredByZone,
     failedByZone,
@@ -674,6 +696,20 @@ async function deliveryPerformanceForRange({ from, to }) {
       },
       lastStatusUpdateAt: { $gte: from, $lte: to },
     }),
+    Order.aggregate([
+      { $match: placedSalesMatch },
+      {
+        $group: {
+          _id: {
+            $cond: [{ $eq: ['$orderSource', 'manual'] }, 'manual', 'shopify'],
+          },
+          ordersMade: { $sum: 1 },
+          delivered: {
+            $sum: { $cond: [{ $eq: ['$internalStatus', 'delivered'] }, 1, 0] },
+          },
+        },
+      },
+    ]),
     Order.find({
       internalStatus: 'delivered',
       deliveredAt: { $gte: from, $lte: to },
@@ -731,7 +767,13 @@ async function deliveryPerformanceForRange({ from, to }) {
   ]);
 
   const attempted = delivered + failed + refusedReturns;
-  const successRate = attempted > 0 ? pct(delivered, attempted) : null;
+  const attemptSuccessRate = attempted > 0 ? pct(delivered, attempted) : null;
+  const sourceRows = Object.fromEntries((placedBySource || []).map((row) => [row._id, row]));
+  const shopify = sourceDeliveryStats(sourceRows.shopify);
+  const manual = sourceDeliveryStats(sourceRows.manual);
+  const ordersMade = shopify.ordersMade + manual.ordersMade;
+  const deliveredOfOrders = shopify.delivered + manual.delivered;
+  const successRate = ordersMade > 0 ? pct(deliveredOfOrders, ordersMade) : null;
 
   const byZoneMap = new Map();
   for (const row of deliveredByZone || []) {
@@ -777,7 +819,12 @@ async function deliveryPerformanceForRange({ from, to }) {
 
   return {
     successRate,
+    attemptSuccessRate,
     delivered,
+    deliveredOfOrders,
+    ordersMade,
+    shopify,
+    manual,
     failed,
     refused: refusedReturns,
     attempted,
@@ -1376,7 +1423,12 @@ async function buildDashboardCore(range, preset) {
       orderRange.empty
         ? Promise.resolve({
             successRate: null,
+            attemptSuccessRate: null,
             delivered: 0,
+            deliveredOfOrders: 0,
+            ordersMade: 0,
+            shopify: { ordersMade: 0, delivered: 0, successRate: null },
+            manual: { ordersMade: 0, delivered: 0, successRate: null },
             failed: 0,
             refused: 0,
             attempted: 0,
