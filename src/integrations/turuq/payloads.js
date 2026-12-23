@@ -108,32 +108,11 @@ export function turuqNormalProducts(order, variantsById = new Map()) {
   });
 }
 
-function shopifyVariantNumericId(item, variant) {
-  const raw = variant?.shopifyVariantId || item?.variantId?.shopifyVariantId || item?.shopifyVariantId || '';
-  return String(raw).replace(/\D/g, '');
-}
-
-/**
- * Turuq exchange/refund UID: stored Turuq id, 13-digit barcode, Gazelle SKU,
- * then Shopify variant id when retrying an unknown-product rejection.
- */
-export function turuqLineUid(item, variant, { uidMode } = {}) {
-  if (uidMode === 'shopifyVariant') {
-    const numeric = shopifyVariantNumericId(item, variant);
-    if (numeric) return numeric;
-  }
-  const mapped = String(variant?.turuqUid || item?.turuqUid || '').trim();
-  if (mapped) return mapped;
-  const barcode = String(variant?.barcode || item?.barcode || '').replace(/\D/g, '');
-  if (/^\d{13}$/.test(barcode)) return barcode;
-  return String(item?.sku || variant?.sku || '').trim();
-}
-
-export function turuqMappedProducts(lines, variantsById = new Map(), { exchangeType, uidMode } = {}) {
+export function turuqMappedProducts(lines, variantsById = new Map(), { exchangeType } = {}) {
   return (lines || [])
     .map((item) => {
       const variant = variantOf(item, variantsById);
-      const uid = turuqLineUid(item, variant, { uidMode });
+      const uid = String(item.sku || variant?.sku || '').trim();
       const qty = Math.max(1, Number(item.quantity) || 1);
       const row = {
         UID: uid,
@@ -201,11 +180,10 @@ export function buildNormalOrderPayload(order, customer, variantsById = new Map(
   return payload;
 }
 
-export function buildExchangeOrderPayload(order, customer, variantsById = new Map(), { uidMode } = {}) {
-  const added = turuqMappedProducts(order?.items || [], variantsById, { exchangeType: 'ADDED', uidMode });
+export function buildExchangeOrderPayload(order, customer, variantsById = new Map()) {
+  const added = turuqMappedProducts(order?.items || [], variantsById, { exchangeType: 'ADDED' });
   const returned = turuqMappedProducts(order?.bostaReturnItems || [], variantsById, {
     exchangeType: 'RETURNED',
-    uidMode,
   });
   return {
     customer: customerBlock(order, customer, { strictPhone: true }),
@@ -217,13 +195,13 @@ export function buildExchangeOrderPayload(order, customer, variantsById = new Ma
   };
 }
 
-export function buildRefundOrderPayload(order, customer, variantsById = new Map(), { uidMode } = {}) {
+export function buildRefundOrderPayload(order, customer, variantsById = new Map()) {
   const lines = (order?.bostaReturnItems && order.bostaReturnItems.length)
     ? order.bostaReturnItems
     : (order?.items || []);
   return {
     customer: customerBlock(order, customer, { strictPhone: true }),
-    products: turuqMappedProducts(lines, variantsById, { uidMode }),
+    products: turuqMappedProducts(lines, variantsById),
     type: 'REFUND',
     notes: String(order?.shopifyOrderName || order?.shopifyOrderId || 'Gazelle refund pickup'),
     refundedAmount: 0,
@@ -298,48 +276,14 @@ export function explainTuruqCreateError(message, payload) {
   const raw = String(message || '');
   const lower = raw.toLowerCase();
   const city = payload?.customer?.governorate || payload?.customer?.address || '';
-  if (lower.includes('unknown product identifier')) {
-    return `${raw} Map these Gazelle SKUs in the Turuq dashboard, then retry.`;
-  }
   if (lower.includes('governorate') || lower.includes('invalid address') || lower.includes('address')) {
     return `Turuq rejected the address (${city || 'unknown city'}). Use a supported governorate name, then retry.`;
+  }
+  if (lower.includes('unknown product identifier')) {
+    return `${raw} Map these Gazelle SKUs in the Turuq dashboard, then retry.`;
   }
   if (lower.includes('integratorid already exists')) {
     return 'This order number is already on Turuq. Check the Turuq dashboard or retry Send.';
   }
   return raw;
-}
-
-/** Address / phone / governorate failures can be retried after Fix address. SKU mapping cannot. */
-export function turuqFailureNeedsAddressFix(message) {
-  const msg = String(message || '').toLowerCase();
-  if (!msg) return false;
-  if (/unknown product|product identifier|mapped sku|map these gazelle skus/.test(msg)) return false;
-  return /governorate|invalid address|street address|missing street|needs a street|needs the customer|phone|city must map|\baddress\b/.test(
-    msg
-  );
-}
-
-/**
- * Bosta / Flextock failed creates are often address problems, so saving the ship-to
- * clears them for retry. Turuq SKU mapping failures must stay visible.
- */
-export function clearFailedShipmentsAfterAddressSave(order) {
-  if (!order) return order;
-  if (order.bostaShipmentStatus === 'failed' && !order.bostaDeliveryId) {
-    order.bostaShipmentStatus = 'none';
-    order.bostaShipmentError = null;
-  }
-  if (order.flextockShipmentStatus === 'failed' && !order.flextockOrderCode) {
-    order.flextockShipmentStatus = 'none';
-    order.flextockShipmentError = null;
-  }
-  if (order.turuqShipmentStatus === 'failed' && !order.turuqOid) {
-    const leftTuruq = order.shippingMethod !== 'turuq';
-    if (leftTuruq || turuqFailureNeedsAddressFix(order.turuqShipmentError)) {
-      order.turuqShipmentStatus = 'none';
-      order.turuqShipmentError = null;
-    }
-  }
-  return order;
 }

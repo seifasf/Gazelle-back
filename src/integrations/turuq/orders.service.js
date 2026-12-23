@@ -18,7 +18,7 @@ async function variantsForOrder(order) {
   ].filter(Boolean);
   if (!ids.length) return new Map();
   const rows = await Variant.find({ _id: { $in: ids } }).select(
-    'sku title color size barcode shopifyVariantId sellingPrice turuqUid'
+    'sku title color size shopifyVariantId sellingPrice'
   );
   return new Map(rows.map((v) => [String(v._id), v]));
 }
@@ -154,25 +154,7 @@ export async function createTuruqOrder(order, customer) {
     throw err;
   }
 
-  let created;
-  try {
-    created = await postCreate(path, payload, order);
-  } catch (err) {
-    const unknownSku = /unknown product identifier/i.test(err.message || '');
-    if (!unknownSku || kind === 'normal') throw err;
-    const altPayload =
-      kind === 'refund'
-        ? buildRefundOrderPayload(order, customer, variantsById, { uidMode: 'shopifyVariant' })
-        : buildExchangeOrderPayload(order, customer, variantsById, { uidMode: 'shopifyVariant' });
-    const before = (payload.products || []).map((p) => p.UID).join(',');
-    const after = (altPayload.products || []).map((p) => p.UID).join(',');
-    if (!after || after === before) throw err;
-    try {
-      created = await postCreate(path, altPayload, order);
-    } catch {
-      throw err;
-    }
-  }
+  const created = await postCreate(path, payload, order);
   const oid = String(created?.OID || '').trim();
   if (!oid) {
     const err = new Error('Turuq created the order but did not return an OID');

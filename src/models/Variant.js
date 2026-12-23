@@ -7,8 +7,6 @@ const variantSchema = new mongoose.Schema(
     shopifyInventoryItemId: { type: String, required: true },
     sku: { type: String, required: true, index: true },
     barcode: String,
-    /** Turuq 13-digit product UID, used for exchange/refund when the Gazelle SKU is not mapped. */
-    turuqUid: String,
     title: { type: String, required: true, maxlength: 255 },
     color: String,
     size: String,
