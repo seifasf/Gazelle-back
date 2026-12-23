@@ -420,18 +420,9 @@ export async function updateShippingAddress(req, res, next) {
     }
 
     // Address fix after a failed Bosta / Flextock create — clear so stock can retry scan & ship.
-    if (order.bostaShipmentStatus === 'failed' && !order.bostaDeliveryId) {
-      order.bostaShipmentStatus = 'none';
-      order.bostaShipmentError = null;
-    }
-    if (order.flextockShipmentStatus === 'failed' && !order.flextockOrderCode) {
-      order.flextockShipmentStatus = 'none';
-      order.flextockShipmentError = null;
-    }
-    if (order.turuqShipmentStatus === 'failed' && !order.turuqOid) {
-      order.turuqShipmentStatus = 'none';
-      order.turuqShipmentError = null;
-    }
+    // Turuq SKU mapping failures stay until Send succeeds; saving the address does not map products.
+    const { clearFailedShipmentsAfterAddressSave } = await import('../integrations/turuq/payloads.js');
+    clearFailedShipmentsAfterAddressSave(order);
 
     if (addressChanged) {
       order.shippingAddressLockedAt = new Date();
