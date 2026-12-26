@@ -1014,8 +1014,9 @@ export async function getPickList() {
       { delayedUntil: { $exists: false } },
       { delayedUntil: { $lte: todayEnd } },
     ],
-    // Bosta return pickups live in Returning to Warehouse, never on the pick list.
-    $nor: [{ isReturnOrder: true, shippingMethod: 'bosta' }],
+    // Customer returns are handled only in Returns & Replacements.
+    // Exchanges remain here because the replacement items still need packing.
+    $nor: [{ isReturnOrder: true, isExchangeOrder: { $ne: true } }],
   })
     // Newest ready-to-ship first so newly joined orders are easy to spot/select.
     .sort({ verifiedAt: -1, placedAt: -1 })

@@ -62,7 +62,14 @@ function flattenOrder(order) {
 }
 
 export async function getWarehouseBacklog({ from, to } = {}) {
-  const orders = await Order.find({ internalStatus: { $in: WAREHOUSE_STATUSES } })
+  const orders = await Order.find({
+    internalStatus: { $in: WAREHOUSE_STATUSES },
+    $nor: [{
+      internalStatus: 'verified_ready_for_shipping',
+      isReturnOrder: true,
+      isExchangeOrder: { $ne: true },
+    }],
+  })
     .populate('customerId', 'fullName phone')
     .populate('assignedStockManagerId', 'name')
     .sort({ verifiedAt: 1, placedAt: 1 })

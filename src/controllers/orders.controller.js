@@ -357,7 +357,7 @@ export async function updateShippingAddress(req, res, next) {
       } else if (order.isReturnOrder && shippingMethod === 'pickup') {
         // Store pickup refund allowed
       } else if (order.isReturnOrder && shippingMethod === 'turuq') {
-        // Turuq refund pickup — Ready to ship, then Fulfillment sends the refund order.
+        // Turuq refund pickup — send the refund order from Returns & Replacements.
       } else if (order.isReturnOrder && shippingMethod !== 'bosta' && shippingMethod !== 'local_shipping') {
         return res.status(400).json({ error: 'Return pickups must use Bosta, Local shipping, Pickup, or Turuq' });
       }

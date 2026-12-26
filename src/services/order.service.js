@@ -3313,12 +3313,14 @@ export async function getOrderStateCounts() {
       placedAt: { $gte: cutoff },
       internalStatus: 'verified_ready_for_shipping',
       shippingMethod: { $ne: 'pickup' },
+      $nor: [{ isReturnOrder: true, isExchangeOrder: { $ne: true } }],
       ...shipReady,
     }),
     Order.countDocuments({
       placedAt: { $gte: cutoff },
       internalStatus: 'verified_ready_for_shipping',
       shippingMethod: 'pickup',
+      $nor: [{ isReturnOrder: true, isExchangeOrder: { $ne: true } }],
       ...shipReady,
     }),
   ]);
