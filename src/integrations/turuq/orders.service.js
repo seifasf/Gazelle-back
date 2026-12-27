@@ -5,7 +5,6 @@ import {
   buildRefundOrderPayload,
   explainTuruqCreateError,
   turuqIntegratorId,
-  validateMappedOrderPayload,
   validateNormalOrderPayload,
 } from './payloads.js';
 import Variant from '../../models/Variant.js';
@@ -21,7 +20,7 @@ async function variantsForOrder(order) {
   const query = Variant.find({ _id: { $in: ids } }).select(
     'sku title color size shopifyVariantId sellingPrice productId'
   );
-  if (order.isExchangeOrder && !order.isReturnOrder) {
+  if (order.isExchangeOrder || order.isReturnOrder) {
     query.populate('productId', 'title');
   }
   const rows = await query;
@@ -137,7 +136,7 @@ export async function createTuruqOrder(order, customer) {
   let kind = 'normal';
 
   if (order.isReturnOrder) {
-    path = '/orders/refund';
+    path = '/orders/integration';
     payload = buildRefundOrderPayload(order, customer, variantsById);
     kind = 'refund';
   } else if (order.isExchangeOrder) {
@@ -149,10 +148,7 @@ export async function createTuruqOrder(order, customer) {
     payload = buildNormalOrderPayload(order, customer, variantsById);
   }
 
-  const errors =
-    kind === 'refund'
-      ? validateMappedOrderPayload(payload, { kind })
-      : validateNormalOrderPayload(payload);
+  const errors = validateNormalOrderPayload(payload);
   if (errors.length) {
     const err = new Error(errors[0]);
     err.statusCode = 400;

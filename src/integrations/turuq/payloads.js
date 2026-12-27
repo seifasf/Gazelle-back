@@ -235,18 +235,41 @@ export function buildExchangeOrderPayload(order, customer, variantsById = new Ma
   return payload;
 }
 
+/** Collection-only return sent through the normal endpoint, without requiring Turuq product mapping. */
 export function buildRefundOrderPayload(order, customer, variantsById = new Map()) {
   const lines = (order?.bostaReturnItems && order.bostaReturnItems.length)
     ? order.bostaReturnItems
     : (order?.items || []);
-  return {
-    customer: customerBlock(order, customer, { strictPhone: true }),
-    products: turuqMappedProducts(lines, variantsById),
-    type: 'REFUND',
-    notes: String(order?.shopifyOrderName || order?.shopifyOrderId || 'Gazelle refund pickup'),
-    refundedAmount: 0,
-    handlesShipping: 'BRAND',
+  const products = turuqNormalProducts({ items: lines }, variantsById).map((product, index) => {
+    const item = lines[index];
+    const variant = variantOf(item, variantsById);
+    const id = item.variantId?._id || item.variantId || variant?._id;
+    return {
+      ...product,
+      id: id ? String(id) : `refund-${index + 1}`,
+      name: `RETURN - COLLECT FROM CUSTOMER - ${exchangeItemName(item, variant)}`,
+      price: Number(item.unitSellingPrice) > 0 ? product.price : priceString(variant?.sellingPrice),
+      properties: ['RETURN - مرتجع: collect this item from the customer and bring it to Gazelle warehouse.'],
+    };
+  });
+  const collect = lines.map((item) => exchangeItemDescription(item, variantsById)).join('; ');
+  const ref = order?.shopifyOrderName || order?.shopifyOrderId || 'Gazelle refund pickup';
+  const integratorId = turuqIntegratorId(order);
+  const payload = {
+    customer: customerBlock(order, customer),
+    products,
+    total: 0,
+    notes: [
+      `RETURN - مرتجع ${ref}: COLLECTION ONLY. Collect the item from the customer and bring it to Gazelle warehouse. Do not deliver a package. Do not collect money.`,
+      collect ? `COLLECT: ${collect}.` : null,
+      order?.verificationNote,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 500),
   };
+  if (integratorId) payload.integratorId = integratorId;
+  return payload;
 }
 
 function phoneOk(phone, { strict = false } = {}) {

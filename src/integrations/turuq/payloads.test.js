@@ -7,7 +7,6 @@ import {
   buildNormalOrderPayload,
   buildRefundOrderPayload,
   validateNormalOrderPayload,
-  validateMappedOrderPayload,
 } from './payloads.js';
 
 test('maps Cairo neighborhoods and Arabic city names to Turuq governorates', () => {
@@ -65,25 +64,43 @@ test('normal create payload uses COD total, prepaid 0, and required product fiel
   assert.equal(prepaid.total, 0);
 });
 
-test('refund payload uses mapped SKU UIDs and 01 phone', () => {
-  const payload = buildRefundOrderPayload(
-    {
-      isReturnOrder: true,
-      shopifyOrderId: 'M-1500',
-      shippingAddress: {
-        fullName: 'Omar Hassan',
-        phone: '01009876543',
-        line1: '45 Tahrir St',
-        city: 'Cairo',
-      },
-      items: [{ sku: 'GZ-RET', quantity: 1, unitSellingPrice: 500 }],
+test('refund payload uses normal delivery fields and asks the courier to collect the return', () => {
+  const order = {
+    isReturnOrder: true,
+    shopifyOrderId: 'M-1500',
+    paymentMethod: 'cod',
+    totalSellingPrice: 500,
+    shippingFee: 50,
+    shippingAddress: {
+      fullName: 'Omar Hassan',
+      phone: '01009876543',
+      line1: '45 Tahrir St',
+      city: 'Cairo',
     },
-    { fullName: 'Omar Hassan', phone: '01009876543' }
-  );
-  assert.equal(payload.type, 'REFUND');
-  assert.equal(payload.products[0].UID, 'GZ-RET');
-  assert.equal(payload.handlesShipping, 'BRAND');
-  assert.deepEqual(validateMappedOrderPayload(payload, { kind: 'refund' }), []);
+    items: [{ variantId: 'other', sku: 'GZ-OTHER', quantity: 1, unitSellingPrice: 500 }],
+    bostaReturnItems: [{ variantId: 'ret', sku: 'GZ-RET', quantity: 2, unitSellingPrice: 0 }],
+  };
+  const variants = new Map([
+    ['ret', { _id: 'ret', title: '40 / Black', color: 'Black', size: '40', sellingPrice: 500, productId: { title: 'Ankle Boots' } }],
+  ]);
+  const payload = buildRefundOrderPayload(order, { fullName: 'Omar Hassan', phone: '01009876543' }, variants);
+  assert.equal(payload.type, undefined);
+  assert.equal(payload.total, 0);
+  assert.equal(payload.integratorId, 1_000_001_500);
+  assert.equal(payload.customer.first_name, 'Omar');
+  assert.equal(payload.products.length, 1);
+  assert.equal(payload.products[0].id, 'ret');
+  assert.equal(payload.products[0].UID, undefined);
+  assert.equal(payload.products[0].quantity, 2);
+  assert.equal(payload.products[0].price, '500.00');
+  assert.match(payload.products[0].name, /COLLECT FROM CUSTOMER - Ankle Boots/);
+  assert.match(payload.notes, /COLLECTION ONLY/);
+  assert.match(payload.notes, /COLLECT: Ankle Boots \(Black \/ Size 40\) x2/);
+  assert.deepEqual(validateNormalOrderPayload(payload), []);
+
+  const fallback = buildRefundOrderPayload({ ...order, bostaReturnItems: [] }, null, variants);
+  assert.equal(fallback.products[0].id, 'other');
+  assert.deepEqual(validateNormalOrderPayload(fallback), []);
 });
 
 test('exchange uses normal delivery fields and tells the courier what to collect', async () => {
