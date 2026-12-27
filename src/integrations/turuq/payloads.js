@@ -180,19 +180,59 @@ export function buildNormalOrderPayload(order, customer, variantsById = new Map(
   return payload;
 }
 
+function exchangeItemName(item, variant) {
+  const productTitle = variant?.productId?.title;
+  if (productTitle) return String(productTitle);
+  return String(item?.title || variant?.title || item?.sku || variant?.sku || 'Product');
+}
+
+function exchangeItemDescription(item, variantsById) {
+  const variant = variantOf(item, variantsById);
+  const qty = Math.max(1, Number(item.quantity) || 1);
+  return `${exchangeItemName(item, variant)} (${itemVariantLabel(item, variant)}) x${qty}`;
+}
+
+/**
+ * Gazelle stores its own stock and uses Turuq only as a courier.
+ * Send exchanges as normal deliveries with collection instructions,
+ * because the normal endpoint does not require products registered in Turuq.
+ */
 export function buildExchangeOrderPayload(order, customer, variantsById = new Map()) {
-  const added = turuqMappedProducts(order?.items || [], variantsById, { exchangeType: 'ADDED' });
-  const returned = turuqMappedProducts(order?.bostaReturnItems || [], variantsById, {
-    exchangeType: 'RETURNED',
+  const payload = buildNormalOrderPayload(order, customer, variantsById);
+  const returned = (order?.bostaReturnItems || [])
+    .map((item) => exchangeItemDescription(item, variantsById))
+    .join('; ');
+  const added = (order?.items || [])
+    .map((item) => exchangeItemDescription(item, variantsById))
+    .join('; ');
+  const collect = returned || 'the original item from the customer';
+  const ref = order?.shopifyOrderName || order?.shopifyOrderId || 'Gazelle exchange';
+
+  payload.products = payload.products.map((product, index) => {
+    const item = order.items[index];
+    const variant = variantOf(item, variantsById);
+    const id = item.variantId?._id || item.variantId || variant?._id;
+    return {
+      ...product,
+      id: id ? String(id) : `exchange-${index + 1}`,
+      name: `EXCHANGE - ${exchangeItemName(item, variant)}`,
+      // Exchange lines often store 0 here; the amount to collect remains payload.total.
+      price: Number(item.unitSellingPrice) > 0 ? product.price : priceString(variant?.sellingPrice),
+      properties: [`EXCHANGE - استبدال: collect from customer: ${collect}`],
+    };
   });
-  return {
-    customer: customerBlock(order, customer, { strictPhone: true }),
-    products: [...returned, ...added],
-    type: 'EXCHANGE',
-    notes: String(order?.shopifyOrderName || order?.shopifyOrderId || 'Gazelle exchange'),
-    priceDifference: turuqCodTotal(order),
-    handlesShipping: 'BRAND',
-  };
+
+  payload.notes = [
+    `EXCHANGE - استبدال ${ref}: deliver the new item and collect the old item from the customer.`,
+    `COLLECT: ${collect}.`,
+    added ? `DELIVER: ${added}.` : null,
+    order?.verificationNote,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 500);
+
+  return payload;
 }
 
 export function buildRefundOrderPayload(order, customer, variantsById = new Map()) {

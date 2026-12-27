@@ -85,3 +85,41 @@ test('refund payload uses mapped SKU UIDs and 01 phone', () => {
   assert.equal(payload.handlesShipping, 'BRAND');
   assert.deepEqual(validateMappedOrderPayload(payload, { kind: 'refund' }), []);
 });
+
+test('exchange uses normal delivery fields and tells the courier what to collect', async () => {
+  const { buildExchangeOrderPayload } = await import('./payloads.js');
+  const variants = new Map([
+    ['old', { _id: 'old', sku: 'OLD-40', title: '40 / Black', color: 'Black', size: '40', productId: { title: 'Ankle Boots' } }],
+    ['new', { _id: 'new', sku: 'NEW-40', title: '40 / Black', color: 'Black', size: '40', productId: { title: 'Knee-High Boots' } }],
+  ]);
+  const order = {
+    isExchangeOrder: true,
+    orderSource: 'manual',
+    shopifyOrderId: 'M-1564',
+    shopifyOrderName: 'M-1564',
+    paymentMethod: 'cod',
+    totalSellingPrice: 1200,
+    exchangeCreditAmount: 1000,
+    shippingFee: 50,
+    shippingAddress: { fullName: 'Sara Ahmed', phone: '01012345678', line1: '15 El-Nasr St', city: 'Cairo' },
+    items: [{ variantId: 'new', sku: 'NEW-40', quantity: 1, unitSellingPrice: 1200 }],
+    bostaReturnItems: [{ variantId: 'old', sku: 'OLD-40', quantity: 1, unitSellingPrice: 1000 }],
+  };
+  const payload = buildExchangeOrderPayload(order, null, variants);
+  assert.deepEqual(validateNormalOrderPayload(payload), []);
+  assert.equal(payload.type, undefined);
+  assert.equal(payload.total, 250);
+  assert.equal(payload.integratorId, 1_000_001_564);
+  assert.equal(payload.products.length, 1);
+  assert.equal(payload.products[0].name, 'EXCHANGE - Knee-High Boots');
+  assert.equal(payload.products[0].id, 'new');
+  assert.equal(payload.products[0].UID, undefined);
+  assert.match(payload.notes, /^EXCHANGE.*M-1564/);
+  assert.match(payload.notes, /COLLECT: Ankle Boots \(Black \/ Size 40\) x1/);
+  assert.match(payload.notes, /DELIVER: Knee-High Boots \(Black \/ Size 40\) x1/);
+  assert.match(payload.products[0].properties[0], /Ankle Boots/);
+
+  const long = buildExchangeOrderPayload({ ...order, verificationNote: 'x'.repeat(1000) }, null, variants);
+  assert.equal(long.notes.length, 500);
+  assert.match(long.notes, /COLLECT: Ankle Boots/);
+});

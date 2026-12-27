@@ -9,6 +9,7 @@ import {
   validateNormalOrderPayload,
 } from './payloads.js';
 import Variant from '../../models/Variant.js';
+import '../../models/Product.js';
 import logger from '../../utils/logger.js';
 
 async function variantsForOrder(order) {
@@ -17,9 +18,13 @@ async function variantsForOrder(order) {
     ...(order?.bostaReturnItems || []).map((i) => i.variantId?._id || i.variantId),
   ].filter(Boolean);
   if (!ids.length) return new Map();
-  const rows = await Variant.find({ _id: { $in: ids } }).select(
-    'sku title color size shopifyVariantId sellingPrice'
+  const query = Variant.find({ _id: { $in: ids } }).select(
+    'sku title color size shopifyVariantId sellingPrice productId'
   );
+  if (order.isExchangeOrder && !order.isReturnOrder) {
+    query.populate('productId', 'title');
+  }
+  const rows = await query;
   return new Map(rows.map((v) => [String(v._id), v]));
 }
 
@@ -136,7 +141,8 @@ export async function createTuruqOrder(order, customer) {
     payload = buildRefundOrderPayload(order, customer, variantsById);
     kind = 'refund';
   } else if (order.isExchangeOrder) {
-    path = '/orders/exchange';
+    // Gazelle ships from its own warehouse; normal deliveries need no Turuq product mapping.
+    path = '/orders/integration';
     payload = buildExchangeOrderPayload(order, customer, variantsById);
     kind = 'exchange';
   } else {
@@ -144,9 +150,9 @@ export async function createTuruqOrder(order, customer) {
   }
 
   const errors =
-    kind === 'normal'
-      ? validateNormalOrderPayload(payload)
-      : validateMappedOrderPayload(payload, { kind });
+    kind === 'refund'
+      ? validateMappedOrderPayload(payload, { kind })
+      : validateNormalOrderPayload(payload);
   if (errors.length) {
     const err = new Error(errors[0]);
     err.statusCode = 400;
