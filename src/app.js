@@ -9,6 +9,8 @@ import bostaWebhookRouter from './webhooks/bosta.router.js';
 import paymobWebhookRouter from './webhooks/paymob.router.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import logger from './utils/logger.js';
+import { createChatGptOAuthRouter } from './integrations/chatgpt/auth.js';
+import { createChatGptRouter } from './integrations/chatgpt/routes.js';
 
 function corsOptions() {
   const raw = config.CORS_ORIGIN?.trim();
@@ -47,6 +49,8 @@ export function createApp() {
   app.use('/webhooks/paymob', express.json(), paymobWebhookRouter);
 
   app.use(express.json());
+  app.use(createChatGptOAuthRouter());
+  app.use(createChatGptRouter());
   app.use('/api/v1', apiRoutes);
 
   app.get('/', (_req, res) => {
