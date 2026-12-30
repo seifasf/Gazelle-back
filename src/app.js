@@ -25,8 +25,8 @@ function corsOptions() {
 export function createApp() {
   const app = express();
 
-  // Render (and similar hosts) terminate TLS at the edge.
-  app.set('trust proxy', 1);
+  // Render terminates TLS. Production browser calls also pass through Vercel.
+  app.set('trust proxy', 2);
 
   app.use(helmet());
   app.use(cors(corsOptions()));
